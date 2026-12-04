@@ -1,14 +1,17 @@
 // Developer self-test: `ClaudeAwake --selftest <outdir>`.
-// Logic checks (ladder, hysteresis, fx queue, commit/cancel) plus frozen frames of the real overlay
-// layers rendered to PNG, and the menu-bar icon set. Never runs in normal use.
+// Logic checks (ladder, hysteresis, level mapping, labels, the AI switches never touching the time,
+// commit/cancel, physics staying finite) plus frozen frames of the real overlay layers rendered to PNG,
+// and the menu-bar icon set. Never runs in normal use.
 import AppKit
 
 final class TestHost: DragHost {
     var committed: [Double] = []
     var began = 0, ended = 0
+    var lastPreview: (CGFloat, Int, Bool) = (0, -1, false)
     func dragBegan() { began += 1 }
     func dragEnded() { ended += 1 }
     func dragCommitted(minutes: Double) { committed.append(minutes) }
+    func dragPreview(level: CGFloat, step: Int, steam: Bool) { lastPreview = (level, step, steam) }
     var aiName: String { return "Claude" }
 }
 
@@ -24,13 +27,13 @@ enum SelfTest {
         let out = args.drop(while: { $0 != "--selftest" }).dropFirst().first ?? "/tmp/awake-selftest"
         try? FileManager.default.createDirectory(atPath: out, withIntermediateDirectories: true)
         logic()
+        switches(out)
         drags(out)
         icons(out)
         print(fails == 0 ? "ALL PASS" : "\(fails) FAILED")
     }
 
     static func logic() {
-        // every step's own start distance + hysteresis
         for (i, s) in Tok.steps.enumerated() {
             check(Tok.stepFor(s.d + 4, i == 0 ? -1 : i - 1) == i, "enter step \(i) at d=\(s.d)+4")
             if i > 0 { check(Tok.stepFor(s.d + 3, i - 1) == i - 1, "not yet step \(i) at d=\(s.d)+3") }
@@ -39,23 +42,69 @@ enum SelfTest {
         }
         check(Tok.stepFor(10, -1) == -1, "dead zone d=10")
         check(Tok.stepFor(500, -1) == 9, "far pull = infinity")
-        check(abs(Tok.posFor(52) - 1) < 0.001 && abs(Tok.posFor(376) - 9) < 0.001, "fill position at rungs")
-        check(Tok.name(120) == "שעתיים" && Tok.name(.infinity) == "∞", "names")
+        check(abs(Cup.FR(0) - 0.10) < 1e-6 && abs(Cup.FR(8) - 0.90) < 1e-6 && abs(Cup.FR(9) - 1) < 1e-6, "level ladder .10 / .90 / brim")
+        check(abs(CupIcon.frac(minutes: 240) - 0.9) < 1e-6 && abs(CupIcon.frac(minutes: 60) - Cup.FR(5)) < 1e-6 && CupIcon.frac(minutes: 0) == 0, "minutes to level")
+        check(abs(CupIcon.frac(minutes: 90) - Cup.FR(5.5)) < 1e-6, "90 min sits half way between 1 hr and 2 hr")
+        check(Tok.label(15) == "Up to 15 min" && Tok.label(240) == "Up to 4 hr" && Tok.label(.infinity) == "No limit", "capsule labels")
+        check(Tok.steps.map { Tok.barShort($0.minutes) } == ["15m", "20m", "25m", "30m", "45m", "1h", "2h", "3h", "4h", "∞"], "bar text during a pull")
+        check(Tok.steps.map { Tok.name($0.minutes) } == ["15 min", "20 min", "25 min", "30 min", "45 min", "1 hr", "2 hr", "3 hr", "4 hr", "∞"], "menu chips")
+        // no em dash anywhere in the user-facing words
+        let words = Tok.steps.map { Tok.label($0.minutes) + Tok.name($0.minutes) }.joined() + Brand.name
+        check(!words.contains("\u{2014}"), "no em dash")
     }
 
-    static func makeEngine(_ host: TestHost, clock: UnsafeMutablePointer<Double>, reduce: Bool = false) -> DragEngine {
+    /// The AI switches choose which AI is listened to. They never change the time and never arm or disarm.
+    static func switches(_ out: String) {
+        let dir = out + "/flags"
+        try? FileManager.default.removeItem(atPath: dir)
+        let keepDir = flagDir, keepDefaults = defaults
+        flagDir = dir
+        let suite = "awake-selftest-\(getpid())"
+        let d = UserDefaults(suiteName: suite)!
+        d.removePersistentDomain(forName: suite)
+        defaults = d
+        // the app's own logic, against its own defaults object
+        let a = SwitchProbe(defaults: d, dir: dir)
+        a.arm(minutes: 45)
+        let end0 = a.armedEnd
+        check(end0 != nil && a.armed, "arm 45 min")
+        check(a.flag("claude") != nil && a.flag("gpt") == nil, "Claude flag written, GPT not (default: listen to Claude)")
+        a.setWatching("claude", false)
+        check(a.armedEnd == end0 && a.armed, "Claude switch off: time unchanged, still on")
+        check(a.flag("claude") == nil, "Claude switch off: Claude flag removed")
+        a.setWatching("claude", true)
+        check(a.armedEnd == end0 && a.flag("claude").map { abs($0 - end0!) < 1 } == true, "Claude switch on: same end time back in the flag")
+        a.setWatching("gpt", true)
+        if a.d.supportsGPT {
+            check(a.armedEnd == end0 && a.flag("gpt").map { abs($0 - end0!) < 1 } == true, "GPT switch on: joins the same window")
+        } else {   // this Mac's watcher predates GPT support: the GPT flag must not be written, the time still unchanged
+            check(a.armedEnd == end0 && a.flag("gpt") == nil, "GPT switch on with a v1 watcher: time unchanged, no GPT flag")
+        }
+        a.off()
+        a.setWatching("claude", false); a.setWatching("claude", true)
+        check(!a.armed && a.flag("claude") == nil, "switch while off does not arm")
+        a.arm(minutes: .infinity)
+        check(a.armedEnd == .infinity && a.flag("claude") == .infinity, "infinity writes inf")
+        d.removePersistentDomain(forName: suite)
+        flagDir = keepDir; defaults = keepDefaults
+    }
+
+    static func makeEngine(_ host: TestHost, clock: UnsafeMutablePointer<Double>, reduce: Bool = false, dark: Bool = false) -> DragEngine {
         let e = DragEngine()
         e.offscreen = true
         e.soundOn = false
         e.forceReduce = reduce
+        e.forceSolid = false
+        e.forceDark = dark
         e.host = host
         e.screensOverride = [NSScreen.main ?? NSScreen.screens[0]]
         e.clock = { clock.pointee }
         return e
     }
 
-    /// Pull from the icon to (dist, angle) over `pullMs`, hold for `holdMs`, return the engine mid-flight.
-    static func pull(_ e: DragEngine, clock: UnsafeMutablePointer<Double>, icon: CGPoint, dist: CGFloat, angleDeg: CGFloat, pullMs: Double, holdMs: Double) {
+    /// Pull from the icon to (dist, angle) over `pullMs`, hold for `holdMs`.
+    static func pull(_ e: DragEngine, clock: UnsafeMutablePointer<Double>, icon: CGPoint, dist: CGFloat, angleDeg: CGFloat, pullMs: Double, holdMs: Double,
+                     wobble: ((Double) -> CGFloat)? = nil) {
         e.begin(iconG: icon, mouseG: CGPoint(x: icon.x, y: icon.y + 5))
         let a = angleDeg * .pi / 180
         let steps = max(1, Int(pullMs / 16))
@@ -66,25 +115,24 @@ enum SelfTest {
             e.tick()
         }
         var held = 0.0
-        while held < holdMs { clock.pointee += 16; held += 16; e.tick() }
+        while held < holdMs {
+            clock.pointee += 16; held += 16
+            if let w = wobble { e.move(to: CGPoint(x: e.sx - sin(a) * dist + w(held), y: e.sy + cos(a) * dist)) }
+            e.tick()
+        }
     }
 
     static func snap(_ e: DragEngine, _ path: String, dark: Bool, crop: CGRect) {
         guard let s = e.scenes.first else { print("no scene"); return }
         let sc: CGFloat = 2
         let W = Int(crop.width * sc), H = Int(crop.height * sc)
-        let cs = CGColorSpace(name: CGColorSpace.sRGB)!
-        guard let ctx = CGContext(data: nil, width: W, height: H, bitsPerComponent: 8, bytesPerRow: 0, space: cs, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return }
-        // desktop stand-in, like the prototype's light and dark backgrounds
-        let g = CGGradient(colorsSpace: cs, colors: (dark ? [Geo.rgb(0x10172B), Geo.rgb(0x2B1D33)] : [Geo.rgb(0xB9D3EE), Geo.rgb(0xF6DCC6)]) as CFArray, locations: [0, 1])!
+        guard let ctx = CGContext(data: nil, width: W, height: H, bitsPerComponent: 8, bytesPerRow: 0, space: sRGB, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return }
+        // desktop stand-in, like the prototype's light and dark wallpapers
+        let g = grad(dark ? [(0, hex(0x1B1511)), (1, hex(0x0F0C0A))] : [(0, hex(0xECE4DA)), (1, hex(0xCDBCA8))])
         ctx.drawLinearGradient(g, start: .zero, end: CGPoint(x: W, y: H), options: [])
-        // menu bar strip
-        ctx.setFillColor(dark ? CGColor(gray: 0.12, alpha: 0.8) : CGColor(gray: 0.93, alpha: 0.8))
-        let barTopLocal = s.gRect.height - (0 - crop.minY)   // not used for math below, kept for clarity
-        _ = barTopLocal
         ctx.scaleBy(x: sc, y: sc)
-        // map: crop rect (in G) -> bitmap. Root layer is local y-up; local = (g.x - gx0, H - (g.y - gy0)).
         let localCropMinY = s.gRect.height - (crop.maxY - s.gRect.minY)
+        ctx.setFillColor(dark ? CGColor(gray: 0.12, alpha: 0.8) : CGColor(gray: 0.93, alpha: 0.8))
         ctx.fill(CGRect(x: 0, y: crop.height - (24 - (crop.minY - s.gRect.minY)), width: crop.width, height: 24))
         ctx.translateBy(x: -(crop.minX - s.gRect.minX), y: -localCropMinY)
         func disp(_ l: CALayer) { l.displayIfNeeded(); l.sublayers?.forEach(disp) }
@@ -96,24 +144,32 @@ enum SelfTest {
         }
     }
 
+    static func finite(_ e: DragEngine) -> Bool {
+        let s = e.sim
+        return [s.th, s.thv, s.lv, s.lvv, s.s, s.sv, s.w1, s.w2, s.rip, s.ofl, s.pool, e.sc, e.sagX, e.sagY].allSatisfy { $0.isFinite }
+    }
+
     static func drags(_ out: String) {
         let scr = NSScreen.main ?? NSScreen.screens[0]
         let gr = GSpace.rect(of: scr)
         let icon = CGPoint(x: gr.maxX - 140, y: gr.minY + 12)
-        let crop = CGRect(x: gr.maxX - 640, y: gr.minY, width: 640, height: 520)
+        let crop = CGRect(x: gr.maxX - 640, y: gr.minY, width: 640, height: 560)
         let clk = UnsafeMutablePointer<Double>.allocate(capacity: 1); clk.pointee = 100_000
 
-        // 1) every step: pull, release, check the committed duration
+        // 1) every step: pull, release, check the committed duration and the level it reached
         for (i, s) in Tok.steps.enumerated() {
             let host = TestHost(), e = makeEngine(host, clock: clk)
-            pull(e, clock: clk, icon: icon, dist: s.d + 10, angleDeg: 35, pullMs: 400, holdMs: 100)
+            pull(e, clock: clk, icon: icon, dist: s.d + 10, angleDeg: 25, pullMs: 400, holdMs: 900)
             check(e.step == i, "drag to d=\(s.d + 10) shows step \(i) (\(Tok.name(s.minutes)))")
+            let want = Cup.FR(Tok.posFor(s.d + 10))
+            check(abs(e.sim.lv - want) < 0.03, "level settles at \(String(format: "%.2f", want)) (got \(String(format: "%.3f", e.sim.lv)))")
+            check(host.lastPreview.1 == i, "menu bar preview shows step \(i)")
             e.release()
-            for _ in 0..<400 { clk.pointee += 16; e.tick() }
+            for _ in 0..<200 { clk.pointee += 16; e.tick() }
             check(host.committed == [s.minutes], "release commits \(Tok.name(s.minutes)), got \(host.committed)")
             check(host.ended == 1 && !e.active, "overlay closes after release")
         }
-        // 2) dead zone and above-the-anchor releases cancel
+        // 2) dead zone, above the anchor, Esc
         do {
             let host = TestHost(), e = makeEngine(host, clock: clk)
             pull(e, clock: clk, icon: icon, dist: 15, angleDeg: 20, pullMs: 200, holdMs: 50)
@@ -122,71 +178,124 @@ enum SelfTest {
             let h2 = TestHost(), e2 = makeEngine(h2, clock: clk)
             pull(e2, clock: clk, icon: icon, dist: 200, angleDeg: 35, pullMs: 300, holdMs: 50)
             e2.cancel(); for _ in 0..<100 { clk.pointee += 16; e2.tick() }
-            check(h2.committed.isEmpty && h2.ended == 1, "Esc cancels with step 6 showing")
+            check(h2.committed.isEmpty && h2.ended == 1, "Esc cancels with 1 hr showing")
+            let h3 = TestHost(), e3 = makeEngine(h3, clock: clk)
+            pull(e3, clock: clk, icon: icon, dist: 200, angleDeg: 35, pullMs: 300, holdMs: 50)
+            e3.move(to: CGPoint(x: e3.sx, y: e3.sy - 30)); clk.pointee += 16; e3.tick()
+            check(e3.step == -1, "pointer above the anchor drops to no step")
+            e3.release(); for _ in 0..<100 { clk.pointee += 16; e3.tick() }
+            check(h3.committed.isEmpty, "release above the anchor cancels")
         }
-        // 3) queue: one flick to infinity queues coffee, cup, can, line at 0/380/760/1280
+        // 3) the hint: runs 1.7 s, never commits; a real press stops it
         do {
             let host = TestHost(), e = makeEngine(host, clock: clk)
-            e.begin(iconG: icon, mouseG: CGPoint(x: icon.x, y: icon.y + 5))
-            clk.pointee += 16; e.move(to: CGPoint(x: e.sx - 230, y: e.sy + 330)); e.tick()
-            let t0 = e.fx.first?.t0 ?? 0
-            let offs = e.fx.map { Int($0.t0 - t0) }, kinds = e.fx.map { $0.kind }
-            check(kinds == ["coffee", "cola", "energy", "line"], "items in order: \(kinds)")
-            check(offs == [0, 380, 760, 1280], "queue offsets \(offs)")
-            e.release()
-            // commit waits for the queue: still open at 2.5 s, closed by 3.3 s
-            var closedAt = 0.0; let r0 = clk.pointee
-            for _ in 0..<300 { clk.pointee += 16; e.tick(); if !e.active { closedAt = clk.pointee - r0; break } }
-            check(closedAt > 2400 && closedAt < 3300, "overlay held for the queue, closed at \(Int(closedAt)) ms")
-            check(host.committed == [.infinity], "flick to infinity commits no cap")
+            e.hint(iconG: icon)
+            var n = 0; while e.active && n < 400 { clk.pointee += 16; e.tick(); n += 1 }
+            check(host.committed.isEmpty && !e.active && n > 100, "hint plays and lets go without committing (\(n) frames)")
+            let h2 = TestHost(), e2 = makeEngine(h2, clock: clk)
+            e2.hint(iconG: icon); for _ in 0..<20 { clk.pointee += 16; e2.tick() }
+            e2.abortHint()
+            check(!e2.active && h2.committed.isEmpty, "a real press stops the hint at once")
         }
-        // 4) frozen frames for the eye
+        // 4) first frame with a timestamp before the last one (the prototype's NaN trap): stays finite
+        do {
+            let host = TestHost(), e = makeEngine(host, clock: clk)
+            e.hint(iconG: icon)
+            clk.pointee -= 5; e.tick(); clk.pointee += 5
+            for _ in 0..<30 { clk.pointee += 16; e.tick() }
+            check(finite(e), "negative first delta stays finite")
+            e.abortHint()
+        }
+        // 5) a sideways shake swings the cup and sloshes, and it settles
+        do {
+            let host = TestHost(), e = makeEngine(host, clock: clk)
+            var maxTh: CGFloat = 0, maxS: CGFloat = 0
+            pull(e, clock: clk, icon: icon, dist: 200, angleDeg: 20, pullMs: 300, holdMs: 0)
+            for k in 0..<90 {
+                clk.pointee += 16
+                let w = 70 * sin(Double(k) * 16 / 1000 * 2 * .pi * 1.6)
+                e.move(to: CGPoint(x: e.sx - sin(0.35) * 200 + CGFloat(w), y: e.sy + cos(0.35) * 200)); e.tick()
+                maxTh = max(maxTh, abs(e.sim.th)); maxS = max(maxS, abs(e.sim.s))
+            }
+            check(maxTh > 0.05 && maxTh <= Liquid.pendMax + 1e-6, "shake swings the cup (max \(String(format: "%.2f", maxTh)) rad, cap \(Liquid.pendMax))")
+            check(maxS > 0.02, "surface sloshes (max \(String(format: "%.3f", maxS)))")
+            for _ in 0..<120 { clk.pointee += 16; e.tick() }
+            check(abs(e.sim.th) < 0.02, "swing settles within 2 s (\(String(format: "%.3f", e.sim.th)))")
+            check(finite(e), "shake stays finite")
+            e.cancel(); for _ in 0..<60 { clk.pointee += 16; e.tick() }
+        }
+        // 6) infinity overflows: rivulets run, the saucer pools and drips; Reduce Motion: no drops, no swing
+        do {
+            let host = TestHost(), e = makeEngine(host, clock: clk)
+            pull(e, clock: clk, icon: icon, dist: 400, angleDeg: 20, pullMs: 400, holdMs: 2000)
+            check(e.sim.ofl > 0.9, "infinity: dome over the rim (\(String(format: "%.2f", e.sim.ofl)))")
+            check(e.sim.riv.contains { $0.st != 0 }, "infinity: rivulets running")
+            var maxPool: CGFloat = 0, sawDrop = false, poolAt: Double = 0
+            for k in 0..<(20_000 / 16) {
+                clk.pointee += 16; e.tick(); maxPool = max(maxPool, e.sim.pool)
+                if e.sim.pool > 0.85 && poolAt == 0 { poolAt = Double(k * 16 + 2400) }
+                if !e.sim.drops.isEmpty { sawDrop = true }
+            }
+            check(maxPool > 0.85 && sawDrop, "infinity: saucer pools (at \(Int(poolAt)) ms) and drips")
+            check(host.lastPreview.2, "infinity: menu bar steam on while held")
+            e.release(); for _ in 0..<100 { clk.pointee += 16; e.tick() }
+            check(host.committed == [.infinity], "infinity commits no limit")
+            let h2 = TestHost(), e2 = makeEngine(h2, clock: clk, reduce: true)
+            var maxTh: CGFloat = 0, drops = 0
+            pull(e2, clock: clk, icon: icon, dist: 400, angleDeg: 20, pullMs: 200, holdMs: 6000) { t in CGFloat(60 * sin(t / 150)) }
+            for _ in 0..<60 { clk.pointee += 16; e2.tick(); maxTh = max(maxTh, abs(e2.sim.th)); drops = max(drops, e2.sim.drops.count) }
+            check(maxTh == 0 && drops == 0, "Reduce Motion: no swing, no drops")
+            e2.cancel(); for _ in 0..<60 { clk.pointee += 16; e2.tick() }
+        }
+
+        // 7) frozen frames for the eye
         let shots: [(String, CGFloat, CGFloat, Double, Bool)] = [
-            ("01-deadzone", 14, 30, 200, false),
-            ("02-15min", 40, 35, 300, false),
-            ("03-45min", 150, 35, 400, false),
-            ("04-1h-coffee-hang", 190, 35, 200, false),       // coffee at its rung (hang)
-            ("05-1h-coffee-flight", 190, 35, 520, false),     // mid flight
-            ("06-1h-gulp", 190, 35, 900, false),              // gulp + stars
-            ("07-2h-cup", 236, 35, 220, false),
-            ("08-3h-can", 284, 35, 220, false),
-            ("09-4h", 330, 35, 2200, false),
-            ("10-inf-tile", 390, 35, 1480, false),
-            ("11-inf-dip", 390, 35, 1280 + 700, false),
-            ("12-inf-jerk", 390, 35, 1280 + 880, false),
-            ("13-inf-after", 390, 35, 3600, false),
-            ("14-2h-dark", 236, 20, 1400, true),
-            ("15-30min-left", 120, -50, 400, false),
+            ("01-deadzone", 14, 25, 600, false),
+            ("02-15min", 40, 25, 900, false),
+            ("03-30min", 118, 25, 900, false),
+            ("04-1hr", 186, 25, 900, false),
+            ("05-2hr", 234, 25, 900, false),
+            ("06-4hr", 330, 25, 900, false),
+            ("07-infinity", 400, 25, 4000, false),
+            ("08-infinity-dark", 400, 25, 4000, true),
+            ("09-2hr-dark", 234, 25, 900, true),
+            ("10-45min-left", 150, -40, 900, false),
         ]
         for (name, dist, ang, hold, dark) in shots {
-            let host = TestHost(), e = makeEngine(host, clock: clk)
-            pull(e, clock: clk, icon: icon, dist: dist, angleDeg: ang, pullMs: 240, holdMs: hold)
+            let host = TestHost(), e = makeEngine(host, clock: clk, dark: dark)
+            pull(e, clock: clk, icon: icon, dist: dist, angleDeg: ang, pullMs: 300, holdMs: hold)
             snap(e, out + "/\(name).png", dark: dark, crop: crop)
         }
-        // release mid-pop
-        do {
+        do {   // mid-swing
             let host = TestHost(), e = makeEngine(host, clock: clk)
-            pull(e, clock: clk, icon: icon, dist: 150, angleDeg: 35, pullMs: 240, holdMs: 300)
-            e.release(); for _ in 0..<9 { clk.pointee += 16; e.tick() }
-            snap(e, out + "/16-release-pop.png", dark: false, crop: crop)
+            pull(e, clock: clk, icon: icon, dist: 234, angleDeg: 25, pullMs: 300, holdMs: 0)
+            for k in 0..<22 { clk.pointee += 16; e.move(to: CGPoint(x: e.sx - sin(0.436) * 234 + CGFloat(k) * 9, y: e.sy + cos(0.436) * 234)); e.tick() }
+            snap(e, out + "/11-2hr-swing.png", dark: false, crop: crop)
         }
-        // reduce motion
-        do {
-            let host = TestHost(), e = makeEngine(host, clock: clk, reduce: true)
-            pull(e, clock: clk, icon: icon, dist: 190, angleDeg: 35, pullMs: 240, holdMs: 500)
-            snap(e, out + "/17-reduce-1h.png", dark: false, crop: crop)
+        do {   // release, flying in
+            let host = TestHost(), e = makeEngine(host, clock: clk)
+            pull(e, clock: clk, icon: icon, dist: 186, angleDeg: 25, pullMs: 300, holdMs: 900)
+            e.release(); for _ in 0..<14 { clk.pointee += 16; e.tick() }
+            snap(e, out + "/12-release.png", dark: false, crop: crop)
+        }
+        do {   // Reduce Transparency: solid capsule
+            let host = TestHost(), e = makeEngine(host, clock: clk)
+            e.forceSolid = true
+            pull(e, clock: clk, icon: icon, dist: 186, angleDeg: 25, pullMs: 300, holdMs: 900)
+            snap(e, out + "/13-reduce-transparency.png", dark: false, crop: crop)
         }
     }
 
     static func icons(_ out: String) {
-        var list: [(String, NSImage)] = [("moon", Geo.templateMoon()), ("waiting", Geo.templateSun(Geo.waiting, key: "t-w")), ("working", Geo.templateSun(Geo.working, key: "t-k"))]
-        for n in stride(from: 7, through: 1, by: -1) { list.append(("w\(n)", Geo.templateSun(Geo.working, lit: Geo.litMask(n), key: "t-k\(n)"))) }
-        var dz = Geo.K[0]; dz.rayLen = 0.9
-        list.append(("drowsy", Geo.templateSun(dz, lit: Geo.litMask(1), key: "t-d")))
-        for (i, k) in Geo.K.enumerated() { list.append(("K\(i)", Geo.templateSun(k, key: "t-K\(i)"))) }
+        var list: [(String, NSImage)] = [("off", CupIcon.image(frac: 0))]
+        for (i, m) in [15.0, 20, 25, 30, 45, 60, 120, 180, 240].enumerated() { list.append((Tok.barShort(m), CupIcon.image(frac: Cup.FR(CGFloat(i))))) }
+        list.append(("90m left", CupIcon.image(frac: CupIcon.frac(minutes: 90))))
+        list.append(("∞", CupIcon.image(frac: 1)))
+        for k in [0, 4, 8] { list.append(("steam\(k)", CupIcon.image(frac: 1, steam: CGFloat(k) / 12))) }
         let cell: CGFloat = 80, W = cell * CGFloat(list.count), H: CGFloat = 4 * cell
         let img = NSImage(size: NSSize(width: W, height: H), flipped: false) { _ in
-            for (row, (bg, fg, sz)) in [(NSColor(white: 0.91, alpha: 1), NSColor.black, CGFloat(18)), (NSColor(white: 0.17, alpha: 1), NSColor.white, 18),
+            for (row, (bg, fg, sz)) in [(NSColor(srgbRed: 0xEC / 255.0, green: 0xE4 / 255.0, blue: 0xDA / 255.0, alpha: 1), NSColor(white: 0.08, alpha: 1), CGFloat(18)),
+                                        (NSColor(srgbRed: 0x1C / 255.0, green: 0x16 / 255.0, blue: 0x13 / 255.0, alpha: 1), NSColor(white: 0.95, alpha: 1), 18),
                                         (NSColor(white: 0.91, alpha: 1), NSColor.black, 72), (NSColor(white: 0.17, alpha: 1), NSColor.white, 72)].enumerated() {
                 bg.setFill(); NSRect(x: 0, y: H - CGFloat(row + 1) * cell, width: W, height: cell).fill()
                 for (i, (_, im)) in list.enumerated() {
@@ -204,4 +313,18 @@ enum SelfTest {
         }
         print("icons: " + list.map { $0.0 }.joined(separator: " "))
     }
+}
+
+/// The app's switch and timer logic, driven against a separate defaults suite and flag folder.
+/// Uses the same AppDelegate code paths (arm, allOff, setWatching, syncFlags) through a delegate
+/// instance that never starts the menu bar item's UI.
+final class SwitchProbe {
+    let d: AppDelegate
+    init(defaults: UserDefaults, dir: String) { d = AppDelegate() }   // the globals already point at the test suite and folder
+    var armedEnd: Double? { d.armedEnd }
+    var armed: Bool { d.armed }
+    func arm(minutes: Double) { d.arm(minutes: minutes) }
+    func off() { d.allOff() }
+    func setWatching(_ key: String, _ on: Bool) { d.setWatching(key == "gpt" ? gpt : claude, on) }
+    func flag(_ key: String) -> Double? { d.flagExpiry(key == "gpt" ? gpt : claude) }
 }

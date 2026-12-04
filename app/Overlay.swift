@@ -1,39 +1,43 @@
-// Claude Awake v2 - the drag. Pull a string out of the menu-bar sun to pick how long the Mac may stay awake.
-// Port of the approved prototype (files/02-Design/v2/src/prototype-src.html): same constants, same timeline.
-// Scene math runs in one global, y-down space ("G": origin at the top-left of the primary screen),
-// exactly like the prototype's page coordinates; each screen's overlay converts G to its own layers.
+// The pull. A cream string runs from the menu bar to the cursor; the cursor holds a glass coffee cup by
+// its handle. The further you pull, the fuller the cup and the longer the Mac may stay awake.
+// Port of the approved prototype (files/02-Design/v3-coffee-glass/src/prototype-src.html, frame()).
+// Scene math runs in one global y-down space ("G": origin at the top-left of the primary screen), like the
+// prototype's page coordinates; each screen's overlay converts G to its own layers.
 import AppKit
 import QuartzCore
 
-// MARK: tokens (spec 2.3 / prototype const T)
+// MARK: tokens (spec section 2, prototype const T)
 
 struct LadderStep { let minutes: Double; let d: CGFloat }
 enum Tok {
     static let slop: CGFloat = 4, dead: CGFloat = 24, anchorY: CGFloat = 56, hyst: CGFloat = 4
-    static let sunR: CGFloat = 25, maxRot: CGFloat = 30
     static let steps: [LadderStep] = [
         .init(minutes: 15, d: 24), .init(minutes: 20, d: 52), .init(minutes: 25, d: 80), .init(minutes: 30, d: 108),
         .init(minutes: 45, d: 140), .init(minutes: 60, d: 176), .init(minutes: 120, d: 224), .init(minutes: 180, d: 272),
         .init(minutes: 240, d: 320), .init(minutes: .infinity, d: 376),
     ]
     static let sagK: CGFloat = 260, sagC: CGFloat = 16, sagGain: CGFloat = 0.035, sagMax: CGFloat = 38
-    static let relK: CGFloat = 380, relC: CGFloat = 16, relMin: CGFloat = -28
+    static let relK: CGFloat = 300, relC: CGFloat = 22
     static let growK: CGFloat = 300, growC: CGFloat = 20
-    // caffeine fx, ms from the item's start (spec 2.4, v2.1)
-    static let fxPop: Double = 150, fxHang: Double = 270, fxFly: Double = 540, fxGulp0: Double = 810, fxGulpD: Double = 310
-    static let fxLineFly: Double = 610, fxLineLag: Double = 280, fxGap: Double = 380, fxGapLine: Double = 520, fxKeep: Double = 1500
-    static let items: [String?] = ["coffee", "cola", "energy", nil, "line"]    // steps 5...9
-    static let itemSize: [String: CGFloat] = ["coffee": 1, "cola": 1.3, "energy": 1.05, "line": 1.05]
 
+    /// Menu chip names.
     static func name(_ m: Double) -> String {
-        switch m { case 15: return "15 דק׳"; case 20: return "20 דק׳"; case 25: return "25 דק׳"; case 30: return "30 דק׳"
-        case 45: return "45 דק׳"; case 60: return "שעה"; case 120: return "שעתיים"; case 180: return "3 שעות"; case 240: return "4 שעות"
+        switch m { case 15: return "15 min"; case 20: return "20 min"; case 25: return "25 min"; case 30: return "30 min"
+        case 45: return "45 min"; case 60: return "1 hr"; case 120: return "2 hr"; case 180: return "3 hr"; case 240: return "4 hr"
         default: return "∞" }
     }
+    /// Ladder numerals beside the string.
     static func short(_ m: Double) -> String {
         switch m { case 15: return "15"; case 20: return "20"; case 25: return "25"; case 30: return "30"; case 45: return "45"
-        case 60: return "שעה"; case 120: return "2"; case 180: return "3"; case 240: return "4"; default: return "∞" }
+        case 60: return "1h"; case 120: return "2h"; case 180: return "3h"; case 240: return "4h"; default: return "∞" }
     }
+    /// Menu-bar text during a pull: 15m ... 45m, 1h ... 4h, ∞.
+    static func barShort(_ m: Double) -> String {
+        let s = short(m)
+        return s.allSatisfy(\.isNumber) ? s + "m" : s
+    }
+    /// The capsule's first line.
+    static func label(_ m: Double) -> String { return m.isInfinite ? "No limit" : "Up to " + name(m) }
 
     /// Step with hysteresis: entered at start + 4 going up, left at start - 4 going down.
     static func stepFor(_ d: CGFloat, _ cur: Int) -> Int {
@@ -43,7 +47,7 @@ enum Tok {
         while i >= 0 && d < steps[i].d - hyst { i -= 1 }
         return i
     }
-    /// Continuous fill position 0...9.
+    /// Continuous position 0...9.
     static func posFor(_ d: CGFloat) -> CGFloat {
         if d < dead { return 0 }
         for i in 0..<(steps.count - 1) where d < steps[i + 1].d {
@@ -52,9 +56,6 @@ enum Tok {
         return CGFloat(steps.count - 1)
     }
 }
-
-@inline(__always) func clampf(_ v: CGFloat, _ a: CGFloat, _ b: CGFloat) -> CGFloat { return max(a, min(b, v)) }
-@inline(__always) func lerpf(_ a: CGFloat, _ b: CGFloat, _ t: CGFloat) -> CGFloat { return a + (b - a) * t }
 
 // MARK: coordinate helpers
 
@@ -67,112 +68,129 @@ enum GSpace {
     }
 }
 
-// MARK: drawing payloads
-
-struct ItemDraw { let id: Int; let kind: String; let x, y, scale, rot, alpha: CGFloat }
-struct StarDraw { let x, y, k, a: CGFloat }
-struct SunFrame {
-    var p = Geo.K[0]
-    var opts = Geo.SunOpts()
-    var cx: CGFloat = 0, cy: CGFloat = 0          // layer centre in G (sx, sunY)
-    var tx: CGFloat = 0, ty: CGFloat = 0, rot: CGFloat = 0, scx: CGFloat = 1, scy: CGFloat = 1
-    var stars: [StarDraw] = []
-    var bar: (left: CGFloat, y: CGFloat, w: CGFloat, U: CGFloat)? = nil
-}
-
-final class SunDrawer: NSObject, CALayerDelegate {
-    var frame = SunFrame()
-    let L: CGFloat
-    init(size: CGFloat) { L = size }
-    func action(for layer: CALayer, forKey event: String) -> CAAction? { return NSNull() }
-    func draw(_ layer: CALayer, in ctx: CGContext) {
-        // y-down, origin at G (so everything below is in G coordinates)
-        ctx.translateBy(x: 0, y: L); ctx.scaleBy(x: 1, y: -1)
-        ctx.translateBy(x: L / 2 - frame.cx, y: L / 2 - frame.cy)
-        ctx.saveGState()
-        ctx.translateBy(x: frame.tx, y: frame.ty)
-        ctx.rotate(by: frame.rot * .pi / 180)
-        ctx.scaleBy(x: frame.scx, y: frame.scy)
-        ctx.translateBy(x: -50, y: -50)
-        Geo.drawColorSun(ctx, frame.p, frame.opts)
-        ctx.restoreGState()
-        if let b = frame.bar {
-            let U = b.U
-            let r = CGPath(roundedRect: CGRect(x: b.left, y: b.y - 3.4 * U, width: b.w, height: 6.8 * U),
-                           cornerWidth: min(3.4 * U, b.w / 2), cornerHeight: 3.4 * U, transform: nil)
-            ctx.addPath(r); ctx.setFillColor(.white); ctx.fillPath()
-            ctx.addPath(r); ctx.setStrokeColor(Geo.ink); ctx.setLineWidth(1.5); ctx.strokePath()
-            ctx.addPath(SVGPath.path(Geo.circle(b.left + b.w * 0.3, b.y + 6 * U, 0.9 * U))); ctx.setFillColor(.white); ctx.fillPath()
-            ctx.addPath(SVGPath.path(Geo.circle(b.left + b.w * 0.7, b.y - 6.5 * U, 0.8 * U))); ctx.fillPath()
-        }
-        for s in frame.stars { Geo.drawStar(ctx, s.x, s.y, s.k, s.a) }
-    }
-}
-
-final class ItemDrawer: NSObject, CALayerDelegate {
-    let kind: String
-    var t: Double = 0
-    init(kind: String) { self.kind = kind }
-    func action(for layer: CALayer, forKey event: String) -> CAAction? { return NSNull() }
-    func draw(_ layer: CALayer, in ctx: CGContext) {
-        ctx.translateBy(x: 0, y: 40); ctx.scaleBy(x: 1, y: -1)
-        Geo.drawItem(ctx, kind, t: t)
-    }
-}
-
-/// No implicit animations anywhere in the overlay: every frame sets every value (spec 2.4).
+/// No implicit animations anywhere in the overlay: every frame sets every value.
 final class NoAnim: NSObject, CALayerDelegate {
     static let shared = NoAnim()
     func action(for layer: CALayer, forKey event: String) -> CAAction? { return NSNull() }
 }
 
-// MARK: text images
+// MARK: text art
+
+enum Palette {
+    static let cream = hex(0xF3E4CC), creamL = hex(0xFBF2E2), esp = hex(0x3B2418), espD = hex(0x2A1810)
+    static let nsCreamL = NSColor(srgbRed: 0xFB / 255.0, green: 0xF2 / 255.0, blue: 0xE2 / 255.0, alpha: 1)
+}
 
 enum TextArt {
-    static func outlined(_ s: String, size: CGFloat, weight: NSFont.Weight, strokeW: CGFloat) -> NSImage {
+    /// Ladder numeral: cream fill with a soft dark outline.
+    static func numeral(_ s: String, size: CGFloat, weight: NSFont.Weight) -> NSImage {
         let font = NSFont.systemFont(ofSize: size, weight: weight)
-        let para = NSMutableParagraphStyle(); para.baseWritingDirection = .rightToLeft; para.alignment = .center
-        let base: [NSAttributedString.Key: Any] = [.font: font, .paragraphStyle: para]
+        let base: [NSAttributedString.Key: Any] = [.font: font]
         let sz = (s as NSString).size(withAttributes: base)
-        let pad = strokeW + 1
-        let img = NSImage(size: NSSize(width: ceil(sz.width + pad * 2), height: ceil(sz.height + pad * 2)), flipped: false) { r in
+        let pad: CGFloat = 3
+        return NSImage(size: NSSize(width: ceil(sz.width + pad * 2), height: ceil(sz.height + pad * 2)), flipped: false) { _ in
             guard let ctx = NSGraphicsContext.current?.cgContext else { return false }
             ctx.setLineJoin(.round)
-            let rect = NSRect(x: pad, y: pad, width: sz.width, height: sz.height)
-            var st = base
-            st[.strokeColor] = NSColor(srgbRed: 20 / 255, green: 12 / 255, blue: 0, alpha: 0.6)
-            st[.strokeWidth] = strokeW / size * 100
-            (s as NSString).draw(in: rect, withAttributes: st)
-            var fl = base; fl[.foregroundColor] = NSColor.white
-            (s as NSString).draw(in: rect, withAttributes: fl)
+            let r = NSRect(x: pad, y: pad, width: sz.width, height: sz.height)
+            var st = base; st[.strokeColor] = NSColor(srgbRed: 40 / 255, green: 22 / 255, blue: 12 / 255, alpha: 0.6); st[.strokeWidth] = 3.4 / size * 100
+            (s as NSString).draw(in: r, withAttributes: st)
+            var fl = base; fl[.foregroundColor] = Palette.nsCreamL
+            (s as NSString).draw(in: r, withAttributes: fl)
             return true
         }
-        return img
     }
 
-    /// The label pill (spec 2.5): line 1 the running total, line 2 "כש-Claude עובד".
-    static func label(_ main: String, inf: Bool, sub: String, solid: Bool) -> NSImage {
-        let para = NSMutableParagraphStyle(); para.baseWritingDirection = .rightToLeft; para.alignment = .center
-        let m = NSAttributedString(string: main, attributes: [
-            .font: NSFont.monospacedDigitSystemFont(ofSize: inf ? 19 : 17, weight: .semibold),
-            .foregroundColor: NSColor(srgbRed: 1, green: 0xD0 / 255.0, blue: 0x70 / 255.0, alpha: 1), .paragraphStyle: para])
-        let s = NSAttributedString(string: sub, attributes: [
-            .font: NSFont.monospacedDigitSystemFont(ofSize: 10.5, weight: .regular),
-            .foregroundColor: NSColor(white: 1, alpha: 0.8), .paragraphStyle: para])
-        let ms = m.size(), ss = s.size()
-        let w = ceil(max(ms.width, ss.width) + 24), h = ceil(ms.height * 0.92 + ss.height + 1 + 10)
-        let img = NSImage(size: NSSize(width: w, height: h), flipped: false) { _ in
-            let path = NSBezierPath(roundedRect: NSRect(x: 0, y: 0, width: w, height: h), xRadius: 11, yRadius: 11)
-            NSColor(srgbRed: 28 / 255, green: 28 / 255, blue: 30 / 255, alpha: solid ? 1 : 0.9).setFill()
-            path.fill()
-            NSColor(white: 1, alpha: 0.18).setStroke()
-            let ring = NSBezierPath(roundedRect: NSRect(x: 0.25, y: 0.25, width: w - 0.5, height: h - 0.5), xRadius: 10.75, yRadius: 10.75)
-            ring.lineWidth = 0.5; ring.stroke()
-            s.draw(in: NSRect(x: 0, y: 5, width: w, height: ss.height))
-            m.draw(in: NSRect(x: 0, y: 5 + ss.height + 1 - ms.height * 0.08, width: w, height: ms.height))
+    /// The Liquid Glass capsule (spec 5): espresso-tinted, bright 1 pt rim, inner glow, faint prismatic ring,
+    /// and the cream bridge toward the cup. `bridgeRight`: the cup is to the capsule's right.
+    /// Returns the image and the capsule rect inside it (the bridge sits outside that rect).
+    static func capsule(size: CGSize, bridgeRight: Bool, solid: Bool) -> (NSImage, CGRect) {
+        let bw: CGFloat = 11, W = size.width + bw, H = size.height
+        let cap = CGRect(x: bridgeRight ? 0 : bw, y: 0, width: size.width, height: H)
+        let img = NSImage(size: NSSize(width: W, height: H), flipped: true) { _ in
+            guard let c = NSGraphicsContext.current?.cgContext else { return false }
+            let rr = min(24, H / 2)
+            let path = CGPath(roundedRect: cap, cornerWidth: rr, cornerHeight: rr, transform: nil)
+            c.saveGState(); c.addPath(path); c.clip()
+            if solid { c.setFillColor(Palette.espD); c.fill(cap) }
+            else {
+                c.drawLinearGradient(grad([(0, rgba(70, 45, 31, 0.80)), (1, rgba(40, 24, 16, 0.88))]),
+                                     start: CGPoint(x: 0, y: cap.minY), end: CGPoint(x: 0, y: cap.maxY), options: [])
+                // inner glow
+                c.setShadow(offset: .zero, blur: 18, color: rgba(255, 236, 210, 0.16))
+                c.addRect(cap.insetBy(dx: -30, dy: -30)); c.addPath(path); c.setFillColor(CGColor(gray: 0, alpha: 1)); c.fillPath(using: .evenOdd)
+                c.setShadow(offset: .zero, blur: 0, color: nil)
+            }
+            // top inner highlight, bottom inner shade
+            c.setFillColor(rgba(255, 244, 222, 0.55)); c.fill(CGRect(x: cap.minX, y: cap.minY, width: cap.width, height: 1))
+            c.setFillColor(CGColor(gray: 0, alpha: 0.3)); c.fill(CGRect(x: cap.minX, y: cap.maxY - 1, width: cap.width, height: 1))
+            c.restoreGState()
+            // 1 pt gradient rim, white top-left to cream bottom-right
+            let ring = CGPath(roundedRect: cap.insetBy(dx: 0.5, dy: 0.5), cornerWidth: rr - 0.5, cornerHeight: rr - 0.5, transform: nil)
+            CupArt.strokeLinear(c, ring, 1, grad([(0, CGColor(gray: 1, alpha: 0.95)), (0.36, CGColor(gray: 1, alpha: 0.05)), (0.6, CGColor(gray: 1, alpha: 0)), (1, rgba(255, 244, 222, 0.5))]),
+                                CGPoint(x: cap.minX, y: cap.minY), CGPoint(x: cap.maxX, y: cap.maxY))
+            if !solid {
+                c.saveGState(); c.setAlpha(0.55)
+                CupArt.strokeLinear(c, ring, 1.2, grad([(0, CGColor(gray: 1, alpha: 0)), (0.62, CGColor(gray: 1, alpha: 0)), (0.78, rgba(140, 170, 255, 0.9)), (0.9, rgba(255, 160, 190, 0.9)), (1, rgba(255, 225, 150, 0.9))]),
+                                    CGPoint(x: cap.minX, y: cap.minY), CGPoint(x: cap.maxX, y: cap.maxY))
+                c.restoreGState()
+            }
+            // bridge, 11 x 2, bright at the capsule end
+            let by = H / 2 - 1
+            let br = CGRect(x: bridgeRight ? cap.maxX : 0, y: by, width: bw, height: 2)
+            let bp = CGPath(roundedRect: br, cornerWidth: 1, cornerHeight: 1, transform: nil)
+            CupArt.fillLinear(c, bp, grad([(0, rgba(255, 244, 222, 0.9)), (1, rgba(255, 244, 222, 0.3))]),
+                              CGPoint(x: bridgeRight ? br.minX : br.maxX, y: 0), CGPoint(x: bridgeRight ? br.maxX : br.minX, y: 0))
             return true
         }
-        return img
+        return (img, cap)
+    }
+
+    static let mainFont = NSFont.monospacedDigitSystemFont(ofSize: 17, weight: .semibold)
+    static let infFont = NSFont.systemFont(ofSize: 21, weight: .semibold)
+    static let subFont = NSFont.systemFont(ofSize: 10.5, weight: .regular)
+    static let capFont = NSFont.systemFont(ofSize: 12.5, weight: .medium)
+
+    static func mainLine(_ m: Double) -> NSAttributedString {
+        let col = Palette.nsCreamL
+        let s = NSMutableAttributedString()
+        if m.isInfinite {
+            s.append(NSAttributedString(string: "∞ ", attributes: [.font: infFont, .foregroundColor: col, .baselineOffset: -1]))
+            s.append(NSAttributedString(string: "No limit", attributes: [.font: mainFont, .foregroundColor: col, .kern: -0.2]))
+        } else {
+            s.append(NSAttributedString(string: Tok.label(m), attributes: [.font: mainFont, .foregroundColor: col, .kern: -0.2]))
+        }
+        return s
+    }
+    static func subLine(_ ai: String) -> NSAttributedString {
+        return NSAttributedString(string: "while \(ai) works", attributes: [.font: subFont, .foregroundColor: Palette.nsCreamL.withAlphaComponent(0.9)])
+    }
+
+    /// Text block image (both lines, left aligned), transparent background.
+    static func text(_ lines: [NSAttributedString], gap: CGFloat) -> NSImage {
+        let sizes = lines.map { $0.size() }
+        let w = ceil(sizes.map { $0.width }.max() ?? 0), h = ceil(sizes.reduce(0) { $0 + $1.height } + gap * CGFloat(max(0, lines.count - 1)))
+        return NSImage(size: NSSize(width: w, height: h), flipped: true) { _ in
+            var y: CGFloat = 0
+            for (l, s) in zip(lines, sizes) { l.draw(at: NSPoint(x: 0, y: y)); y += s.height + gap }
+            return true
+        }
+    }
+}
+
+// MARK: the cup layer
+
+final class CupDrawer: NSObject, CALayerDelegate {
+    weak var sim: CupSim?
+    var mir: CGFloat = 1, reduce = false, dark = false
+    static let pad: CGFloat = 60
+    func action(for layer: CALayer, forKey event: String) -> CAAction? { return NSNull() }
+    func draw(_ layer: CALayer, in c: CGContext) {
+        guard let sim else { return }
+        let P = CupDrawer.pad
+        c.translateBy(x: 0, y: layer.bounds.height); c.scaleBy(x: 1, y: -1)   // y down
+        c.translateBy(x: P + Cup.KX, y: P + Cup.KY)                          // knot
+        c.translateBy(x: -mir * Cup.KXc, y: -Cup.KYc); c.scaleBy(x: mir, y: 1) // cup space
+        CupArt.draw(c, sim: sim, reduce: reduce, dark: dark, px: layer.contentsScale)
     }
 }
 
@@ -184,21 +202,20 @@ final class Scene {
     let window: OverlayPanel
     let root = CALayer()
     let scrim = CAGradientLayer()
-    let rungPassed = CAShapeLayer(), rungAhead = CAShapeLayer()
+    let beadsDark = CAShapeLayer(), beadsCream = CAShapeLayer(), aheadDots = CAShapeLayer()
     var numerals: [CALayer] = []
-    let tether = CAShapeLayer(), strUnder = CAShapeLayer(), strOver = CAShapeLayer()
-    let knobShadow = CAShapeLayer(), knob = CAShapeLayer()
-    let ripple = CAShapeLayer(), sparks = CAShapeLayer(), pulse = CAShapeLayer()
-    let sun = CALayer()
-    let sunDrawer: SunDrawer
-    var items: [Int: (CALayer, ItemDrawer)] = [:]
-    let caption = CALayer()
-    let label = CALayer()
-    var labelKey = ""
+    let ropeUnder = CAShapeLayer(), ropeOver = CAShapeLayer(), pinShadow = CAShapeLayer(), pin = CAShapeLayer()
+    let tether = CAShapeLayer(), ring1 = CAShapeLayer(), ring2 = CAShapeLayer()
+    let cupShadow = CALayer(), cup = CALayer()
+    let cupDrawer = CupDrawer()
+    var dropBodies: [CAShapeLayer] = [], dropLights: [CAShapeLayer] = []
+    let pillBg = CALayer(), pillText = CALayer(), capBg = CALayer(), capText = CALayer()
+    var pillKey = "", capKey = ""
+    var pillCap = CGRect.zero, capCap = CGRect.zero
     var toLocal: CGAffineTransform
     let scale: CGFloat
 
-    init(screen: NSScreen, numeralImages: [NSImage], captionImage: NSImage, offscreen: Bool = false) {
+    init(screen: NSScreen, numeralImages: [NSImage]) {
         self.screen = screen
         gRect = GSpace.rect(of: screen)
         scale = screen.backingScaleFactor
@@ -215,7 +232,6 @@ final class Scene {
         let v = NSView(frame: NSRect(origin: .zero, size: screen.frame.size))
         v.wantsLayer = true
         window.contentView = v
-        sunDrawer = SunDrawer(size: 260)
 
         root.frame = CGRect(origin: .zero, size: screen.frame.size)
         root.delegate = NoAnim.shared
@@ -223,47 +239,66 @@ final class Scene {
 
         scrim.type = .radial
         scrim.frame = root.bounds
-        scrim.colors = [CGColor(gray: 0, alpha: 0.05), CGColor(gray: 0, alpha: 0.2), CGColor(gray: 0, alpha: 0.3)]
+        scrim.colors = [rgba(30, 16, 8, 0.04), rgba(30, 16, 8, 0.14), rgba(30, 16, 8, 0.22)]
         scrim.locations = [0, 0.55, 1]
         scrim.opacity = 0
-        for l: CALayer in [scrim, rungPassed, rungAhead, tether, strUnder, strOver, knobShadow, knob, ripple, sparks, pulse, sun, caption, label] {
-            l.delegate = (l === sun) ? sunDrawer : NoAnim.shared
-            l.contentsScale = scale
+        let all: [CALayer] = [scrim, beadsDark, beadsCream, aheadDots, ropeUnder, ropeOver, pinShadow, pin, tether, ring1, ring2,
+                              cupShadow, cup, pillBg, pillText, capBg, capText]
+        for l in all { l.delegate = NoAnim.shared; l.contentsScale = scale }
+        cup.delegate = cupDrawer
+        beadsDark.fillColor = rgba(40, 22, 12, 0.45)
+        beadsCream.fillColor = Palette.cream
+        aheadDots.fillColor = CGColor(gray: 1, alpha: 0.8)
+        ropeUnder.strokeColor = rgba(40, 22, 12, 0.4); ropeUnder.fillColor = nil; ropeUnder.lineCap = .round
+        ropeOver.strokeColor = Palette.cream; ropeOver.fillColor = nil; ropeOver.lineCap = .round
+        pinShadow.fillColor = rgba(40, 22, 12, 0.4)
+        pin.fillColor = Palette.cream; pin.strokeColor = CGColor(gray: 1, alpha: 1); pin.lineWidth = 1
+        tether.strokeColor = rgba(251, 242, 226, 0.85); tether.lineWidth = 2; tether.lineDashPattern = [2, 5]; tether.lineCap = .round; tether.fillColor = nil
+        ring1.fillColor = nil; ring2.fillColor = nil; ring2.lineWidth = 1
+        // cup: drawn at BASE x screen scale so the layer's own scale never softens it
+        let P = CupDrawer.pad
+        cup.bounds = CGRect(x: 0, y: 0, width: Cup.GW + 2 * P, height: Cup.GH + 2 * P)
+        cup.anchorPoint = CGPoint(x: (P + Cup.KX) / cup.bounds.width, y: 1 - (P + Cup.KY) / cup.bounds.height)
+        cup.contentsScale = scale * Cup.BASE
+        cup.needsDisplayOnBoundsChange = false
+        cupShadow.frame = cup.bounds
+        cupShadow.delegate = NoAnim.shared
+        cup.addSublayer(cupShadow)
+        for l in [pillBg, capBg] {
+            l.shadowColor = rgba(30, 15, 5, 1); l.shadowOpacity = 0.26; l.shadowRadius = 14; l.shadowOffset = CGSize(width: 0, height: -12)
         }
-        rungPassed.strokeColor = Geo.rgb(0xFFB21F); rungPassed.lineWidth = 3.6; rungPassed.lineCap = .round; rungPassed.fillColor = nil
-        rungAhead.strokeColor = CGColor(gray: 1, alpha: 0.6); rungAhead.lineWidth = 2.2; rungAhead.lineCap = .round; rungAhead.fillColor = nil
-        tether.strokeColor = Geo.rgb(0xFFF3C9, 0.6); tether.lineWidth = 2; tether.lineDashPattern = [2, 5]; tether.lineCap = .round; tether.fillColor = nil
-        strUnder.strokeColor = CGColor(srgbRed: 24 / 255, green: 14 / 255, blue: 0, alpha: 0.42); strUnder.lineCap = .round; strUnder.fillColor = nil
-        strOver.strokeColor = Geo.rgb(0xFFF3C9); strOver.lineCap = .round; strOver.fillColor = nil
-        knobShadow.fillColor = CGColor(srgbRed: 24 / 255, green: 14 / 255, blue: 0, alpha: 0.35)
-        knob.strokeColor = .white; knob.lineWidth = 2
-        ripple.fillColor = nil; ripple.strokeColor = Geo.rgb(0xFFD070)
-        sparks.fillColor = nil; sparks.strokeColor = Geo.rgb(0xFFD070); sparks.lineWidth = 3; sparks.lineCap = .round
-        pulse.fillColor = nil; pulse.strokeColor = Geo.rgb(0xFFD070); pulse.lineWidth = 3
-        sun.bounds = CGRect(x: 0, y: 0, width: sunDrawer.L, height: sunDrawer.L)
-        sun.needsDisplayOnBoundsChange = false
         root.addSublayer(scrim)
-        root.addSublayer(rungPassed); root.addSublayer(rungAhead)
+        for l in [beadsDark, beadsCream, aheadDots] { root.addSublayer(l) }
         for img in numeralImages {
             let n = CALayer(); n.delegate = NoAnim.shared; n.contentsScale = scale
             n.contents = img.layerContents(forContentsScale: scale)
             n.bounds = CGRect(origin: .zero, size: img.size); n.isHidden = true
             root.addSublayer(n); numerals.append(n)
         }
-        for l in [tether, strUnder, strOver, knobShadow, knob, ripple, pulse, sparks, sun] { root.addSublayer(l) }
-        caption.contents = captionImage.layerContents(forContentsScale: scale)
-        caption.bounds = CGRect(origin: .zero, size: captionImage.size)
-        root.addSublayer(caption)
-        label.shadowColor = .black; label.shadowOpacity = 0.28; label.shadowRadius = 8; label.shadowOffset = CGSize(width: 0, height: -4)
-        root.addSublayer(label)
-        _ = offscreen
+        for l in [ropeUnder, ropeOver, pinShadow, pin, tether, ring1, ring2, cup] { root.addSublayer(l) }
+        for _ in 0..<16 {
+            let b = CAShapeLayer(), h = CAShapeLayer()
+            for l in [b, h] { l.delegate = NoAnim.shared; l.contentsScale = scale; l.isHidden = true; root.addSublayer(l) }
+            b.fillColor = hex(0x2F1B10); b.strokeColor = rgba(243, 228, 204, 0.6); b.lineWidth = 0.8
+            h.fillColor = rgba(255, 250, 240, 0.85)
+            dropBodies.append(b); dropLights.append(h)
+        }
+        for l in [pillBg, pillText, capBg, capText] { root.addSublayer(l) }
+    }
+
+    /// Cast shadow of cup and saucer, in the cup layer's own (y-up) space.
+    func setShadow(mir: CGFloat, dark: Bool) {
+        let P = CupDrawer.pad, H = cup.bounds.height
+        var t = CGAffineTransform(a: mir, b: 0, c: 0, d: -1, tx: P + Cup.KX - mir * Cup.KXc, ty: H - (P + Cup.KY - Cup.KYc))
+        cupShadow.shadowPath = Cup.silhouette.copy(using: &t)
+        cupShadow.shadowColor = dark ? CGColor(gray: 0, alpha: 1) : rgba(50, 26, 10, 1)
+        cupShadow.shadowOpacity = dark ? 0.5 : 0.2
+        cupShadow.shadowRadius = 13
+        cupShadow.shadowOffset = CGSize(width: 0, height: -18)
     }
 
     func local(_ p: CGPoint) -> CGPoint { return p.applying(toLocal) }
-    func localPath(_ p: CGPath) -> CGPath {
-        var t = toLocal
-        return p.copy(using: &t) ?? p
-    }
+    func localPath(_ p: CGPath) -> CGPath { var t = toLocal; return p.copy(using: &t) ?? p }
     func show() { window.orderFrontRegardless() }
     func hide() { window.orderOut(nil) }
 }
@@ -279,6 +314,8 @@ protocol DragHost: AnyObject {
     func dragBegan()
     func dragEnded()
     func dragCommitted(minutes: Double)
+    /// Live menu-bar preview while the overlay is up: coffee level, step (-1 none), steam on.
+    func dragPreview(level: CGFloat, step: Int, steam: Bool)
     var aiName: String { get }
 }
 
@@ -286,62 +323,63 @@ final class DragEngine {
     weak var host: DragHost?
     var clock: () -> Double = { CACurrentMediaTime() * 1000 }
     var reduceMotion: Bool { return forceReduce ?? NSWorkspace.shared.accessibilityDisplayShouldReduceMotion }
-    var reduceTransparency: Bool { return NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency }
-    var forceReduce: Bool? = nil
+    var reduceTransparency: Bool { return forceSolid ?? NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency }
+    var forceReduce: Bool? = nil, forceSolid: Bool? = nil, forceDark: Bool? = nil
     var soundOn = true
     var offscreen = false
     var externalPointer = false   // developer demo feeds the pointer itself
+    var screensOverride: [NSScreen]? = nil
 
     private(set) var active = false
     var phase = ""           // drag / release / cancel
     var virtualDrag = false
     var ix: CGFloat = 0, iy: CGFloat = 0, sx: CGFloat = 0, sy: CGFloat = 0
-    var mx: CGFloat = 0, my: CGFloat = 0
-    var step = -1
-    var sc: CGFloat = 0.36, scv: CGFloat = 0
-    var sagX: CGFloat = 0, sagY: CGFloat = 0, sagVX: CGFloat = 0, sagVY: CGFloat = 0
-    var kn: CGFloat = 0, knv: CGFloat = 0
-    var pulseT: Double = -10000, last: Double = 0, rT: Double = 0, startT: Double = 0
-    var commitStep = -1
-    var pkx: CGFloat? = nil, pky: CGFloat = 0
-    var posKeep: CGFloat = 0
-    var lx0: CGFloat = 0, ly0: CGFloat = 0, th0: CGFloat = 0
+    var mx: CGFloat = 0, my: CGFloat = 0, kx0: CGFloat = 0, ky0: CGFloat = 0
     var ux: CGFloat = 0, uy: CGFloat = 1
-    var side: CGFloat = 1
+    var step = -1, commitStep = -1
+    var sc: CGFloat = 0.5, scv: CGFloat = 0, q: CGFloat = 1, qv: CGFloat = 0
+    var sagX: CGFloat = 0, sagY: CGFloat = 0, sagVX: CGFloat = 0, sagVY: CGFloat = 0
+    var pulseT: Double = -10000, swapT: Double = -10000, last: Double = 0, rT: Double = 0, startT: Double = 0
+    var posKeep: CGFloat = 0, lvKeep: CGFloat = 0, strA: CGFloat = 0
+    var side: CGFloat = 1, mir: CGFloat = 1
     var dEff: CGFloat = 0
-    struct Fx { let id: Int; let kind: String; let t0: Double; let x, y: CGFloat; var snd = false; var snd2 = false }
-    var fx: [Fx] = []
-    private var fxSeq = 0
+    let sim = CupSim()
     var scenes: [Scene] = []
+    var lastFrame: (kx: CGFloat, ky: CGFloat, th: CGFloat, sc: CGFloat) = (0, 0, 0, 1)
+    var frames = 0
     private var timer: Timer?
     private var hintT0: Double = 0, hintX0: CGFloat = 0
     private var commitWork: DispatchWorkItem?
     private var numeralImages: [NSImage] = []
-    private var captionImage: NSImage!
-    var screensOverride: [NSScreen]? = nil
 
     init() {
         numeralImages = Tok.steps.enumerated().map { i, s in
-            TextArt.outlined(Tok.short(s.minutes), size: i == 9 ? 18 : 12, weight: .semibold, strokeW: 3)
+            TextArt.numeral(Tok.short(s.minutes), size: i == 9 ? 18 : 12, weight: i == 9 ? .bold : .semibold)
         }
-        captionImage = TextArt.outlined("משכו כדי לבחור זמן", size: 13, weight: .semibold, strokeW: 3.5)
     }
 
     // MARK: input
 
-    /// icon: the status item's centre in G.
     func begin(iconG: CGPoint, mouseG: CGPoint, virtual: Bool = false) {
         if active { return }
         ix = iconG.x; iy = iconG.y
         let scr = screenRect(containing: iconG)
         sx = ix; sy = max(iy, scr.minY + Tok.anchorY)
-        fx = []
         side = sx > scr.midX ? -1 : 1
-        active = true; phase = "drag"; step = -1; sc = 0.36; scv = 0; kn = 0; knv = 0; pulseT = -10000
-        commitStep = -1; mx = mouseG.x; my = mouseG.y; posKeep = 0
-        sagX = 0; sagY = 0; sagVX = 0; sagVY = 0; pkx = nil
+        mir = -side                                  // the handle on the side away from the capsule
+        active = true; phase = "drag"; step = -1; commitStep = -1
+        sc = reduceMotion ? Cup.BASE : 0.5; scv = 0; q = 1; qv = 0
+        pulseT = -10000; swapT = -10000
+        mx = mouseG.x; my = mouseG.y; kx0 = mx; ky0 = my; posKeep = 0; strA = 0; lvKeep = 0
+        sagX = 0; sagY = 0; sagVX = 0; sagVY = 0
+        sim.reset()
+        sim.spawnAt = { [weak self] sd in
+            guard let self else { return (.zero, 1) }
+            let f = self.lastFrame
+            return (Cup.toG(CGPoint(x: sd * Cup.SW * 0.88, y: Cup.H + 16), mir: self.mir, kx: f.kx, ky: f.ky, th: f.th, sc: f.sc), f.sc)
+        }
         virtualDrag = virtual
-        last = clock(); startT = last
+        last = clock(); startT = last; frames = 0
         buildScenes()
         host?.dragBegan()
         if !offscreen {
@@ -366,8 +404,14 @@ final class DragEngine {
     }
     func cancel() {
         guard active, phase == "drag" else { return }
-        virtualDrag = false
+        virtualDrag = false; scriptPath = nil
         endDrag(commit: false)
+    }
+    /// A real press during the hint stops the hint at once.
+    func abortHint() {
+        guard active, virtualDrag else { return }
+        virtualDrag = false; scriptPath = nil
+        finish()
     }
 
     /// Developer demo (AWAKE_DEMO): a scripted pointer path through the real overlay. Returns nil to release.
@@ -385,6 +429,7 @@ final class DragEngine {
         begin(iconG: iconG, mouseG: CGPoint(x: iconG.x, y: iconG.y + 2), virtual: true)
     }
 
+    /// The nudge: the cup pulls its own string out a little and lets go.
     func hint(iconG: CGPoint) {
         if active { return }
         hintT0 = clock(); hintX0 = iconG.x; scriptPath = nil   // before begin(): it runs the first frame at once
@@ -393,7 +438,7 @@ final class DragEngine {
 
     // MARK: internals
 
-    private func screenRect(containing p: CGPoint) -> CGRect {
+    func screenRect(containing p: CGPoint) -> CGRect {
         let list = screensOverride ?? NSScreen.screens
         for s in list { let r = GSpace.rect(of: s); if r.contains(p) { return r } }
         // a point on the menu bar's top edge (y == minY) counts for the screen below it
@@ -404,31 +449,31 @@ final class DragEngine {
     private func buildScenes() {
         scenes.forEach { $0.hide() }
         let list = screensOverride ?? NSScreen.screens
-        scenes = list.map { Scene(screen: $0, numeralImages: numeralImages, captionImage: captionImage, offscreen: offscreen) }
+        let dark = forceDark ?? (NSApp.effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua)
+        scenes = list.map { s in
+            let sc = Scene(screen: s, numeralImages: numeralImages)
+            sc.cupDrawer.sim = sim; sc.cupDrawer.mir = mir; sc.cupDrawer.dark = dark
+            sc.setShadow(mir: mir, dark: dark)
+            return sc
+        }
     }
 
     private func endDrag(commit: Bool) {
-        let now = clock()
-        rT = now
-        if commit && !fx.isEmpty { rT = max(rT, fx.map { fxEnd($0) }.max()! - 120) }
-        kn = my < sy - 6 ? 0 : hypot(mx - sx, my - sy); knv = 0
+        rT = clock()
+        kx0 = mx; ky0 = my
+        q = 1; qv = commit ? -1.5 : -0.8
+        SoundBox.shared.pour(rate: 0, inf: false, active: false)
         if commit {
-            phase = "release"; commitStep = step; knv = -60
+            phase = "release"; commitStep = step
             let minutes = Tok.steps[max(0, step)].minutes
-            let delay = (reduceMotion ? 0 : 240) + max(0, rT - now)
+            if soundOn && !offscreen { SoundBox.shared.glass() }
             let w = DispatchWorkItem { [weak self] in self?.host?.dragCommitted(minutes: minutes) }
             commitWork = w
             if offscreen { host?.dragCommitted(minutes: minutes) }
-            else { DispatchQueue.main.asyncAfter(deadline: .now() + delay / 1000, execute: w) }
+            else { DispatchQueue.main.asyncAfter(deadline: .now() + 0.3, execute: w) }
         } else {
-            phase = "cancel"; commitStep = -1; knv = -30
-            fx = []
+            phase = "cancel"; commitStep = -1
         }
-        posKeep = Tok.posFor(kn)
-    }
-
-    private func fxEnd(_ q: Fx) -> Double {
-        return q.t0 + (q.kind == "line" ? 1000 + Tok.fxLineLag : Tok.fxGulp0 + Tok.fxGulpD)
     }
 
     private func finish() {
@@ -436,25 +481,17 @@ final class DragEngine {
         timer?.invalidate(); timer = nil
         for s in scenes { s.hide() }
         scenes = []
-        fx = []
+        SoundBox.shared.pour(rate: 0, inf: false, active: false)
         host?.dragEnded()
     }
 
     private func onStep(_ i: Int) {
         let prev = step, now = clock()
         step = i; pulseT = now
-        if i > prev {
-            if soundOn { SoundBox.shared.tick(step: i, up: true); if i == 9 { SoundBox.shared.infinity() } }
-            for j in max(prev + 1, 5)...max(i, 5) where j <= i {
-                guard let kind = Tok.items[j - 5] else { continue }
-                let nx = -uy, ny = ux, ns: CGFloat = (nx * side > 0) ? -1 : 1, dd = Tok.steps[j].d
-                let lastQ = fx.last
-                let t0 = lastQ.map { max(now, $0.t0 + (kind == "line" ? Tok.fxGapLine : Tok.fxGap)) } ?? now
-                fxSeq += 1
-                fx.append(Fx(id: fxSeq, kind: kind, t0: t0, x: sx + ux * dd + nx * ns * 42, y: sy + uy * dd + ny * ns * 42))
-            }
-        } else if i < prev {
-            if soundOn { SoundBox.shared.tick(step: max(i, 0), up: false) }
+        if i >= 0 { swapT = now }
+        if soundOn {
+            if i > prev { SoundBox.shared.tick(step: i, up: true); if i == 9 { SoundBox.shared.infinity() } }
+            else if i < prev { SoundBox.shared.tick(step: max(i, 0), up: false) }
         }
         if !virtualDrag && !offscreen {
             let hp = NSHapticFeedbackManager.defaultPerformer
@@ -465,31 +502,28 @@ final class DragEngine {
             } else { hp.perform(.generic, performanceTime: .now) }
             if i >= 0 && NSWorkspace.shared.isVoiceOverEnabled {
                 NSAccessibility.post(element: NSApp as Any, notification: .announcementRequested,
-                                     userInfo: [.announcement: labelMain(i), .priority: NSAccessibilityPriorityLevel.high.rawValue])
+                                     userInfo: [.announcement: Tok.label(Tok.steps[i].minutes), .priority: NSAccessibilityPriorityLevel.high.rawValue])
             }
         }
-    }
-
-    func labelMain(_ i: Int) -> String {
-        let m = Tok.steps[i].minutes
-        return m.isInfinite ? "∞ בלי הגבלה" : "עד " + Tok.name(m)
     }
 
     /// One frame. Public so the self-test can drive it with a synthetic clock.
     func tick() {
         guard active else { return }
         let now = clock()
-        var dt = CGFloat(min(0.033, (now - last) / 1000)); if dt <= 0 { dt = 0.016 }
-        last = now
+        // never trust the first timestamp delta: clamp dt to [1 ms, 33 ms] (spec 12)
+        let dt = clampf(CGFloat((now - last) / 1000), 0.001, 0.033)
+        last = max(now, last)
+        frames += 1
         let reduce = reduceMotion
         if virtualDrag, let script = scriptPath {
-            if let g = script(now - hintT0) { mx = g.x; my = g.y }
+            if let g = script(max(0, now - hintT0)) { mx = g.x; my = g.y }
             else { virtualDrag = false; scriptPath = nil; endDrag(commit: scriptCommits && step >= 0) }
         } else if virtualDrag {
-            let p = (now - hintT0) / 1500
+            let p = max(0, (now - hintT0) / 1700)
             if p >= 1 { virtualDrag = false; endDrag(commit: false) }
             else {
-                let dd = 92 * CGFloat(pow(sin(p * .pi), 0.85)) + 3
+                let dd = 104 * CGFloat(pow(sin(p * .pi), 0.85)) + 3
                 mx = hintX0 - 0.35 * dd; my = sy + 0.94 * dd
             }
         } else if phase == "drag" && !offscreen && !externalPointer {
@@ -497,317 +531,202 @@ final class DragEngine {
             NSCursor.closedHand.set()
         }
         let dx = mx - sx, dy = my - sy, d = hypot(dx, dy)
-        if phase == "drag" { if d > 1 { ux = dx / d; uy = dy / d } }
-        var kd = d
+        if phase == "drag" && d > 1 { ux = dx / d; uy = dy / d }
         dEff = (phase == "drag" && my < sy - 6) ? 0 : d
         if phase == "drag" { let ns = Tok.stepFor(dEff, step); if ns != step { onStep(ns) } }
+        var kx: CGFloat, ky: CGFloat, ax = sx, ay = sy
+        if phase == "drag" { kx = mx; ky = my; kx0 = kx; ky0 = ky }
         else {
-            knv += (-Tok.relK * kn - Tok.relC * knv) * dt; kn += knv * dt
-            if kn < Tok.relMin { kn = Tok.relMin; knv = abs(knv) * 0.3 }
-            kd = reduce ? 0 : kn
+            qv += (-Tok.relK * q - Tok.relC * qv) * dt; q += qv * dt; q = max(q, -0.05)
+            let qq = reduce ? 0 : q
+            kx = lerpf(ix, kx0, qq); ky = lerpf(iy, ky0, qq); ax = lerpf(ix, sx, qq); ay = lerpf(iy, sy, qq)
         }
-        let kx = sx + ux * kd, ky = sy + uy * kd
-        if pkx == nil { pkx = kx; pky = ky }
-        let vx = (kx - pkx!) / dt, vy = (ky - pky) / dt; pkx = kx; pky = ky
-        let tx = reduce ? 0 : clampf(-vx * Tok.sagGain, -Tok.sagMax, Tok.sagMax), ty = reduce ? 0 : clampf(-vy * Tok.sagGain, -Tok.sagMax, Tok.sagMax)
-        sagVX += ((tx - sagX) * Tok.sagK - sagVX * Tok.sagC) * dt; sagVY += ((ty - sagY) * Tok.sagK - sagVY * Tok.sagC) * dt
-        sagX += sagVX * dt; sagY += sagVY * dt
+        let drag = phase == "drag"
+        let dead = drag && dEff < Tok.dead
+        let pos = drag ? Tok.posFor(dEff) : posKeep
+        if drag { posKeep = pos }
+        let isInf = drag ? step == 9 : commitStep == 9
+        let lvT: CGFloat = drag ? (step < 0 ? 0 : Cup.FR(pos) * sstep(Tok.dead, Tok.dead + 14, dEff)) : lvKeep
+        if drag { lvKeep = lvT }
+        let BASE = Cup.BASE
         if phase == "release" {
             let p = CGFloat(max(0, (now - rT) / 1000))
-            if reduce { sc = 1 }
-            else { sc = p < 0.26 ? 1 + 0.2 * sin(p / 0.26 * .pi) : (p < 0.38 ? 1 : lerpf(1, 0.36, clampf((p - 0.38) / 0.18, 0, 1))) }
+            sc = p < 0.2 ? BASE * (1 + 0.04 * sin(p / 0.2 * .pi)) : lerpf(BASE, 0.36, sstep(0.26, 0.5, p))
         } else if phase == "cancel" {
             let p = CGFloat((now - rT) / 1000)
-            sc = reduce ? 1 : lerpf(1, 0.36, clampf((p - 0.1) / 0.2, 0, 1))
-        } else if reduce {
-            sc = 1
+            sc = lerpf(BASE, 0.36, sstep(0.12, 0.34, p))
         } else {
-            scv += ((1 - sc) * Tok.growK - scv * Tok.growC) * dt; sc += scv * dt
+            scv += ((BASE - sc) * Tok.growK - scv * Tok.growC) * dt; sc += scv * dt
         }
-        draw(now: now, d: d, kx: kx, ky: ky)
+        sim.step(dt: dt, kx: kx, ky: ky, level: lvT, inf: isInf && (phase == "drag" || phase == "release"), reduce: reduce)
+        if soundOn && !offscreen {
+            SoundBox.shared.pour(rate: abs(sim.lvv) * (sim.lvv > 0 ? 1 : 0.3), inf: isInf && drag, active: drag && !virtualDrag)
+        }
+        let th = reduce ? 0 : sim.th
+        lastFrame = (kx, ky, th, sc)
+        let tx = reduce ? 0 : clampf(-sim.svx * Tok.sagGain, -Tok.sagMax, Tok.sagMax), ty = reduce ? 0 : clampf(-sim.svy * Tok.sagGain, -Tok.sagMax, Tok.sagMax)
+        sagVX += ((tx - sagX) * Tok.sagK - sagVX * Tok.sagC) * dt; sagVY += ((ty - sagY) * Tok.sagK - sagVY * Tok.sagC) * dt
+        sagX = fin(sagX + sagVX * dt); sagY = fin(sagY + sagVY * dt)
+        strA += (((drag && !dead) || !drag ? 1 : 0) - strA) * min(1, dt / 0.09)
+        let op: CGFloat = phase == "release" ? clampf(1 - CGFloat(now - rT - 300) / 320, 0, 1) : (phase == "cancel" ? clampf(1 - CGFloat(now - rT - 160) / 200, 0, 1) : 1)
+        draw(now: now, d: d, kx: kx, ky: ky, ax: ax, ay: ay, dead: dead, th: th, op: op)
+        host?.dragPreview(level: clampf(sim.lv, 0, 1), step: drag ? step : -1, steam: isInf && drag)
         if phase != "drag" {
-            let p = now - rT, end: Double = reduce ? 150 : (phase == "release" ? 620 : 380)
+            let p = now - rT, end: Double = phase == "release" ? 680 : 420
             if p >= end { finish(); return }
         }
     }
 
     // MARK: drawing
 
-    private func draw(now: Double, d: CGFloat, kx: CGFloat, ky: CGFloat) {
+    private func draw(now: Double, d: CGFloat, kx: CGFloat, ky: CGFloat, ax: CGFloat, ay: CGFloat, dead: Bool, th: CGFloat, op: CGFloat) {
         let drag = phase == "drag", reduce = reduceMotion
-        var pos = drag ? Tok.posFor(dEff) : posKeep
-        if drag { posKeep = pos }
-        if reduce && drag { pos = CGFloat(max(0, step)) }   // the sun steps instead of animating (spec 5)
-        let f = clampf(pos / 9, 0, 1), isInf = drag ? step == 9 : commitStep == 9
         let nx = -uy, ny = ux
 
-        // ladder
-        let ladP = CGMutablePath(), ladA = CGMutablePath()
+        // ladder: passed rungs are cream beads; the next two and every hour rung show a dot and their time
+        let beadD = CGMutablePath(), beadC = CGMutablePath(), dots = CGMutablePath()
         var numPos: [CGPoint?] = Array(repeating: nil, count: 10)
-        if drag && dEff >= 8 {
+        if drag && !dead && strA > 0.05 {
             for (i, s) in Tok.steps.enumerated() {
                 let px = sx + ux * s.d, py = sy + uy * s.d
-                let passed = d >= s.d - 0.5, near = i <= step + 3 || i >= 5
-                let path = passed ? ladP : ladA
-                path.move(to: CGPoint(x: px - nx * 9, y: py - ny * 9)); path.addLine(to: CGPoint(x: px + nx * 9, y: py + ny * 9))
-                if !passed && near {
+                let passed = d >= s.d - 0.5, near = i <= step + 2 || i >= 5
+                if passed {
+                    beadD.addEllipse(in: CGRect(x: px - 3.2, y: py - 3.2, width: 6.4, height: 6.4))
+                    beadC.addEllipse(in: CGRect(x: px - 2.5, y: py - 2.5, width: 5, height: 5))
+                } else if near {
                     let ns: CGFloat = (nx * side > 0) ? -1 : 1
-                    numPos[i] = CGPoint(x: px + nx * ns * 22, y: py + ny * ns * 22)
+                    let lx = px + nx * ns * 66, ly = py + ny * ns * 66
+                    let gw = (Cup.W + Cup.SW) * 0.5 * sc + 34
+                    if abs(lx - kx) < gw + 40 && ly > ky - 20 && ly < ky + 130 * sc + 24 { continue }
+                    dots.addEllipse(in: CGRect(x: px - 2, y: py - 2, width: 4, height: 4))
+                    numPos[i] = CGPoint(x: lx, y: ly)
                 }
             }
         }
-        // strings
-        let w = lerpf(3.6, 1.5, clampf(pos / 9, 0, 1))
-        let rad = Tok.sunR * sc
-        let sunY = lerpf(iy, sy, clampf((sc - 0.36) / 0.5, 0, 1))
-        let above = drag && my < sy - 6
-        var strPath: CGPath? = nil, tetherPath: CGPath? = nil
-        if above {
-            let t = CGMutablePath(); t.move(to: CGPoint(x: ix, y: iy)); t.addLine(to: CGPoint(x: sx, y: sunY)); tetherPath = t
-        } else {
-            let ax = sx + ux * rad * 0.5, ay = sy + uy * rad * 0.5
+        // the string, with its pin at the anchor
+        var rope: CGPath? = nil, pinP: CGPath? = nil, pinS: CGPath? = nil, ropeW: CGFloat = 2
+        if strA > 0.02 {
             let p = CGMutablePath(); p.move(to: CGPoint(x: ax, y: ay))
             p.addQuadCurve(to: CGPoint(x: kx, y: ky), control: CGPoint(x: (ax + kx) / 2 + sagX, y: (ay + ky) / 2 + sagY))
-            strPath = p
+            rope = p
+            ropeW = lerpf(2.4, 1.3, clampf(Tok.posFor(d) / 9, 0, 1))
+            pinS = CGPath(ellipseIn: CGRect(x: ax - 4.4, y: ay - 4.4, width: 8.8, height: 8.8), transform: nil)
+            pinP = CGPath(ellipseIn: CGRect(x: ax - 3.4, y: ay - 3.4, width: 6.8, height: 6.8), transform: nil)
         }
-        let kr: CGFloat = drag ? (step < 0 ? 7 : 9) : 8
-        let knobFill = (step >= 0 || !drag) ? Geo.rgb(0xFFB21F) : Geo.rgb(0xFFF3C9)
-
-        // release ripple + sparks, step pulse
-        var ripplePath: CGPath? = nil, rippleAlpha: CGFloat = 0, rippleW: CGFloat = 1
-        var sparkPath: CGPath? = nil, sparkAlpha: CGFloat = 0
+        var tetherP: CGPath? = nil
+        if drag && dead { let t = CGMutablePath(); t.move(to: CGPoint(x: ix, y: iy + 8)); t.addLine(to: CGPoint(x: kx, y: ky)); tetherP = t }
+        // release ring at the icon
+        var r1: CGPath? = nil, r2: CGPath? = nil, rp: CGFloat = 0
         if phase == "release" && !reduce {
-            let p = clampf(CGFloat((now - rT) / 520), 0, 1), n = isInf ? 16 : 10
-            ripplePath = CGPath(ellipseIn: CGRect(x: sx - (30 + 90 * p), y: sunY - (30 + 90 * p), width: 2 * (30 + 90 * p), height: 2 * (30 + 90 * p)), transform: nil)
-            rippleAlpha = 0.7 * (1 - p); rippleW = 4 * (1 - p) + 1
-            let sp = CGMutablePath()
-            for k in 0..<n {
-                let an = CGFloat(k) / CGFloat(n) * .pi * 2 + 0.3, r0 = 44 + 80 * p * (isInf ? 1.4 : 1)
-                sp.move(to: CGPoint(x: sx + cos(an) * r0, y: sunY + sin(an) * r0)); sp.addLine(to: CGPoint(x: sx + cos(an) * (r0 + 10), y: sunY + sin(an) * (r0 + 10)))
+            rp = clampf(CGFloat(now - rT - 330) / 520, 0, 1)
+            if rp > 0 && rp < 1 {
+                let a = 10 + 34 * rp, b = 6 + 18 * rp
+                r1 = CGPath(ellipseIn: CGRect(x: ix - a, y: iy - a, width: 2 * a, height: 2 * a), transform: nil)
+                r2 = CGPath(ellipseIn: CGRect(x: ix - b, y: iy - b, width: 2 * b, height: 2 * b), transform: nil)
             }
-            sparkPath = sp; sparkAlpha = 1 - p
         }
-        let pa = clampf(CGFloat(1 - (now - pulseT) / 260), 0, 1)
-        var pulsePath: CGPath? = nil
-        if drag && pa > 0 && !reduce && step >= 0 {
-            let r = 44 + 30 * (1 - pa)
-            pulsePath = CGPath(ellipseIn: CGRect(x: sx - r, y: sunY - r, width: 2 * r, height: 2 * r), transform: nil)
-        }
+        // capsule placement: attach point on the bowl wall on the capsule side, 40 pt below the rim
+        let showCap = drag && dead
+        let showPill = !dead && (step >= 0 || !drag)
+        let attach = Cup.toG(CGPoint(x: -Cup.hwOut(40), y: 40), mir: mir, kx: kx, ky: ky, th: th, sc: sc)
+        let pop = 1 + (reduce ? 0 : 0.05 * clampf(CGFloat(1 - (now - pulseT) / 220), 0, 1))
+        let pd: CGFloat = drag ? 1 : op
+        let swapP = reduce ? 1 : clampf(CGFloat((now - swapT) / 200), 0, 1), swapE = 1 - pow(1 - swapP, 3)
 
-        // sun + caffeine fx
-        let shake = reduce ? 0 : pow(f, 2) * 2.6
-        let jx = CGFloat.random(in: -1...1) * shake, jy = CGFloat.random(in: -1...1) * shake
-        let p: SunP = isInf ? Geo.K[5] : Geo.params(at: f)
-        let pulse = 1 + (reduce ? 0 : 0.28 * pa)
-        let rot: CGFloat = isInf && !reduce ? CGFloat((now / 55).truncatingRemainder(dividingBy: 360)) : 0
-        let scl = (sc + (reduce ? 0 : 0.015 * CGFloat(sin(now / 350)))) * 0.91
-        let jt: CGFloat = reduce ? 0 : (f > 0.55 ? (f - 0.55) * 0.9 : 0)
-        let jr = (0..<4).map { _ in CGFloat.random(in: -1...1) }
-        var gul: CGFloat = 0, nose: CGFloat = 0, sniff: CGFloat = 0, shk: CGFloat = 0, pulseX: CGFloat = 1
-        var hdx: CGFloat = 0, hdy: CGFloat = 0, hrot: CGFloat = 0, hsy: CGFloat = 1
-        var items: [ItemDraw] = [], stars: [StarDraw] = []
-        var bar: (left: CGFloat, y: CGFloat, w: CGFloat, U: CGFloat)? = nil
-        let U = scl, mX = sx, mY = sunY + 21.5 * U, lineY = sunY + 34 * U, LW = 46 * U
-        fx = fx.filter { now - $0.t0 < Tok.fxKeep }
-        for qi in fx.indices {
-            let q = fx[qi]
-            let raw = now - q.t0; if raw < 0 { continue }
-            let line = q.kind == "line", k = scl * 1.15 * (Tok.itemSize[q.kind] ?? 1)
-            let t = line ? (raw >= Tok.fxLineFly ? raw - Tok.fxLineLag : min(raw, 329)) : raw
-            if reduce && !line {
-                // Reduce Motion: fade in at the mouth and out, no flight (spec 2.4)
-                let a: CGFloat = raw < 150 ? CGFloat(raw / 150) : (raw >= Tok.fxGulp0 ? CGFloat(max(0, 1 - (raw - Tok.fxGulp0) / 150)) : 1)
-                if a > 0 { items.append(ItemDraw(id: q.id, kind: q.kind, x: mX, y: mY, scale: k * 0.8, rot: 0, alpha: a)) }
-            } else if raw < Tok.fxPop {
-                let u = CGFloat(raw / Tok.fxPop), z = u < 0.7 ? u / 0.7 * 1.3 : 1.3 - 0.3 * (u - 0.7) / 0.3
-                items.append(ItemDraw(id: q.id, kind: q.kind, x: q.x, y: q.y, scale: z * k, rot: 0, alpha: 1))
-            } else if raw < Tok.fxHang {
-                let u = CGFloat((raw - Tok.fxPop) / (Tok.fxHang - Tok.fxPop)), wb = reduce ? 0 : sin(u * .pi * 2)
-                items.append(ItemDraw(id: q.id, kind: q.kind, x: q.x, y: q.y, scale: (1 + 0.05 * sin(u * .pi)) * k, rot: wb * 4, alpha: 1))
-            } else if !line && raw < Tok.fxGulp0 {
-                let u = CGFloat((raw - Tok.fxHang) / Tok.fxFly), e = u * u * (3 - 2 * u)
-                let x = lerpf(q.x, mX, e), y = lerpf(q.y, mY, e) - sin(u * .pi) * 16
-                let z = u < 0.8 ? lerpf(1, 0.8, u / 0.8) : lerpf(0.8, 0.25, (u - 0.8) / 0.2)
-                items.append(ItemDraw(id: q.id, kind: q.kind, x: x, y: y, scale: z * k, rot: -14 * u, alpha: 1))
-            }
-            if !line && raw >= Tok.fxGulp0 && raw < Tok.fxGulp0 + Tok.fxGulpD {
-                let u = CGFloat((raw - Tok.fxGulp0) / Tok.fxGulpD); gul = max(gul, sin(u * .pi))
-                if !q.snd { fx[qi].snd = true; if soundOn { SoundBox.shared.gulp() } }
-                for a2 in 0..<4 {
-                    let an = -CGFloat.pi / 2 + (CGFloat(a2) - 1.5) * 0.7, r = 10 + 34 * u
-                    stars.append(StarDraw(x: mX + cos(an) * r * 1.2, y: mY - 8 + sin(an) * r, k: (1 - u) * U * 1.2, a: 1 - u))
-                }
-            }
-            if line {
-                if raw >= Tok.fxHang && raw < Tok.fxLineFly {
-                    let u = CGFloat((raw - Tok.fxHang) / (Tok.fxLineFly - Tok.fxHang)), e = u * u * (3 - 2 * u)
-                    if reduce { items.append(ItemDraw(id: q.id, kind: q.kind, x: sx, y: lineY, scale: 0.8 * k, rot: 0, alpha: 1 - e)) }
-                    else { items.append(ItemDraw(id: q.id, kind: q.kind, x: lerpf(q.x, sx, e), y: lerpf(q.y, lineY, e), scale: lerpf(1, 0.8, e) * k, rot: 0, alpha: 1)) }
-                }
-                if t >= 330 && t < 560 {
-                    let u = CGFloat((t - 330) / 230), hx = lerpf(0.5, -0.5, clampf((u - 0.25) / 0.7, 0, 1)) * LW * 0.9
-                    let left = sx - LW / 2, right = clampf(sx + hx + 3 * U, left, sx + LW / 2)
-                    let ww = right - left
-                    if ww > 1 { bar = (left, lineY, ww, U) }
-                }
-                if t >= 330 {
-                    nose = max(nose, clampf(CGFloat((t - 330) / 60), 0, 1) * (1 - clampf(CGFloat((t - 760) / 140), 0, 1)))
-                    if t < 560 {
-                        let u = CGFloat((t - 330) / 230), dipE = clampf(u / 0.3, 0, 1), ease = dipE * dipE * (3 - 2 * dipE)
-                        hdy = 18 * U * ease + sin(u * .pi * 4) * 3 * U
-                        hdx = lerpf(0.5, -0.5, clampf((u - 0.25) / 0.7, 0, 1)) * LW * 0.9 * 0.7
-                        hrot = -13 * ease + sin(u * .pi * 4) * 5; hsy = 1 - 0.05 * ease
-                        sniff = max(sniff, 0.5 + 0.5 * abs(sin(u * .pi * 2.2)))
-                    } else if t < 620 {
-                        let u = CGFloat((t - 560) / 60), e = 1 - pow(1 - u, 3)
-                        hdy = lerpf(18 * U, -19 * U, e); hdx = lerpf(-0.5 * LW * 0.63, -3 * U, e); hrot = lerpf(-13, 23, e); hsy = lerpf(0.95, 1.12, e)
-                        sniff = 1.3; pulseX = 1.5; shk = max(shk, 2)
-                    } else {
-                        let k2 = CGFloat((t - 620) / 1000), dmp = exp(-k2 * 8)
-                        hdy = -19 * U * dmp * cos(k2 * 36); hdx = -3 * U * dmp; hrot = 23 * dmp * cos(k2 * 36); hsy = 1 + 0.12 * dmp * cos(k2 * 36)
-                        sniff = max(sniff, dmp); pulseX = 1 + 0.5 * dmp; shk = max(shk, 1.6 * dmp)
-                    }
-                }
-                if t >= 380 && !q.snd2 { fx[qi].snd2 = true; if soundOn { SoundBox.shared.snort() } }
-                if t >= 600 && t < 1000 {
-                    let u = CGFloat((t - 600) / 400)
-                    for a2 in 0..<7 {
-                        let an = CGFloat(a2) / 7 * .pi * 2 + 0.4, r = 30 * U + 46 * u
-                        stars.append(StarDraw(x: sx + cos(an) * r, y: sunY + sin(an) * r, k: (1 - u) * U * 1.3, a: 1 - u))
-                    }
-                }
-            }
-        }
-        if reduce { gul *= 0.4; shk = 0 }
-        let sj = shk * CGFloat.random(in: -1...1), sq = 0.08 * gul, hr: CGFloat = reduce ? 0 : 1
-        var sf = SunFrame()
-        sf.p = p
-        sf.opts = Geo.SunOpts(lookX: ux * 0.8, pulse: pulse * pulseX, rayRot: rot, jitter: jt, jr: jr, mouthSq: 1 - 0.8 * gul, nose: nose, sniff: sniff)
-        sf.cx = sx; sf.cy = sunY
-        sf.tx = sx + jx + sj + hdx * hr; sf.ty = sunY + jy + hdy * hr; sf.rot = hrot * hr
-        sf.scx = scl * (1 + sq); sf.scy = scl * (1 - sq) * (reduce ? 1 : hsy)
-        sf.stars = stars; sf.bar = bar
-
-        // label
-        var labelPos: CGPoint? = nil, labelRot: CGFloat = 0, labelScale: CGFloat = 1, labelAlpha: Float = 0
-        let labelSize = currentLabelSize()
-        if drag {
-            if step >= 0 {
-                let hw = labelSize.width / 2
-                let scr = screenRect(containing: CGPoint(x: kx, y: ky))
-                let lx = clampf(kx + side * (hw + 26), scr.minX + hw + 8, scr.maxX - hw - 8)
-                let ly = clampf(ky + 30, scr.minY + 40, scr.maxY - 40)
-                var th = atan2(uy, ux) * 180 / .pi; if th > 90 { th -= 180 }; if th < -90 { th += 180 }
-                th = clampf(th, -Tok.maxRot, Tok.maxRot)
-                let pop = 1 + (reduce ? 0 : 0.18 * clampf(CGFloat(1 - (now - pulseT) / 200), 0, 1))
-                lx0 = lx; ly0 = ly; th0 = th
-                labelPos = CGPoint(x: lx, y: ly); labelRot = th; labelScale = pop; labelAlpha = 1
-            }
-        } else if phase == "release" {
-            let p2 = clampf(CGFloat((now - rT) / 300), 0, 1), e = p2 * p2
-            labelPos = CGPoint(x: lerpf(lx0, sx, e), y: lerpf(ly0, sy, e)); labelRot = th0; labelScale = lerpf(1, 0.4, e)
-            labelAlpha = Float(clampf(1 - p2 * 0.9, 0, 1))
-        }
-
-        // scrim / overlay opacity
-        var scrimA: CGFloat = clampf(CGFloat((now - startT) / 150), 0, 1) * (reduce ? 0.7 : 1)
-        var allA: Float = 1
+        // scrim
+        var scrimA = clampf(CGFloat((now - startT) / 150), 0, 1) * (reduce ? 0.6 : 1)
         if phase != "drag" {
-            let end: Double = reduce ? 150 : (phase == "release" ? 620 : 380)
-            let left = end - (now - rT)
-            if reduce { allA = Float(clampf(CGFloat(left / 150), 0, 1)) }
-            else { scrimA *= clampf(CGFloat(left / 160), 0, 1) }
+            let end: Double = phase == "release" ? 680 : 420
+            scrimA *= clampf(CGFloat(end - (now - rT)) / 150, 0, 1)
         }
 
-        // push to every screen
         CATransaction.begin(); CATransaction.setDisableActions(true)
-        let mainLabel = step >= 0 ? labelMain(step) : ""
+        let solid = reduceTransparency
+        let ai = host?.aiName ?? "Claude"
         for s in scenes {
-            s.root.opacity = allA
             s.scrim.opacity = Float(scrimA)
             let c = s.local(CGPoint(x: sx, y: sy))
-            let farthest = [CGPoint(x: 0, y: 0), CGPoint(x: s.root.bounds.width, y: 0), CGPoint(x: 0, y: s.root.bounds.height), CGPoint(x: s.root.bounds.width, y: s.root.bounds.height)]
-                .map { hypot($0.x - c.x, $0.y - c.y) }.max() ?? 1000
             let W = s.root.bounds.width, H = s.root.bounds.height
+            let far = [CGPoint(x: 0, y: 0), CGPoint(x: W, y: 0), CGPoint(x: 0, y: H), CGPoint(x: W, y: H)].map { hypot($0.x - c.x, $0.y - c.y) }.max() ?? 1000
             s.scrim.startPoint = CGPoint(x: c.x / W, y: c.y / H)
-            s.scrim.endPoint = CGPoint(x: (c.x + farthest) / W, y: (c.y + farthest) / H)
-            s.rungPassed.path = s.localPath(ladP); s.rungAhead.path = s.localPath(ladA)
+            s.scrim.endPoint = CGPoint(x: (c.x + far) / W, y: (c.y + far) / H)
+            s.beadsDark.path = s.localPath(beadD); s.beadsCream.path = s.localPath(beadC); s.aheadDots.path = s.localPath(dots)
             for (i, n) in s.numerals.enumerated() {
                 if let np = numPos[i] { n.isHidden = false; n.position = s.local(np) } else { n.isHidden = true }
             }
-            s.tether.path = tetherPath.map { s.localPath($0) }
-            s.strUnder.path = strPath.map { s.localPath($0) }; s.strOver.path = s.strUnder.path
-            s.strUnder.lineWidth = w + 3.2; s.strOver.lineWidth = w
-            let kc = CGPoint(x: kx, y: ky)
-            s.knobShadow.path = s.localPath(CGPath(ellipseIn: CGRect(x: kc.x - kr - 3, y: kc.y - kr - 3, width: 2 * (kr + 3), height: 2 * (kr + 3)), transform: nil))
-            s.knob.path = s.localPath(CGPath(ellipseIn: CGRect(x: kc.x - kr, y: kc.y - kr, width: 2 * kr, height: 2 * kr), transform: nil))
-            s.knob.fillColor = knobFill
-            s.ripple.path = ripplePath.map { s.localPath($0) }; s.ripple.opacity = Float(rippleAlpha); s.ripple.lineWidth = rippleW
-            s.sparks.path = sparkPath.map { s.localPath($0) }; s.sparks.opacity = Float(sparkAlpha)
-            s.pulse.path = pulsePath.map { s.localPath($0) }; s.pulse.opacity = Float(0.55 * pa)
-            // sun: redraw only on the screen it is on
-            let sunRect = CGRect(x: sx - 130, y: sunY - 130, width: 260, height: 260)
-            if s.gRect.intersects(sunRect) {
-                s.sun.isHidden = false
-                s.sun.position = s.local(CGPoint(x: sx, y: sunY))
-                s.sunDrawer.frame = sf
-                s.sun.setNeedsDisplay()
-            } else { s.sun.isHidden = true }
-            // items
-            var seen = Set<Int>()
-            for it in items {
-                seen.insert(it.id)
-                let pair: (CALayer, ItemDrawer)
-                if let e = s.items[it.id] { pair = e }
-                else {
-                    let dr = ItemDrawer(kind: it.kind), l = CALayer()
-                    l.delegate = dr; l.bounds = CGRect(x: 0, y: 0, width: 40, height: 40); l.contentsScale = s.scale * 2
-                    s.root.insertSublayer(l, above: s.sun)
-                    pair = (l, dr); s.items[it.id] = pair
-                }
-                let (l, dr) = pair
-                l.position = s.local(CGPoint(x: it.x, y: it.y))
-                l.transform = CATransform3DConcat(CATransform3DMakeScale(it.scale, it.scale, 1), CATransform3DMakeRotation(-it.rot * .pi / 180, 0, 0, 1))
-                l.opacity = Float(it.alpha)
-                if it.kind == "coffee" || dr.t == 0 { dr.t = now; l.setNeedsDisplay() }
+            s.ropeUnder.path = rope.map { s.localPath($0) }; s.ropeOver.path = s.ropeUnder.path
+            s.ropeUnder.lineWidth = ropeW + 2.6; s.ropeOver.lineWidth = ropeW
+            s.pinShadow.path = pinS.map { s.localPath($0) }; s.pin.path = pinP.map { s.localPath($0) }
+            for l in [s.ropeUnder, s.ropeOver, s.pinShadow, s.pin] { l.opacity = Float(strA) }
+            s.tether.path = tetherP.map { s.localPath($0) }
+            s.ring1.path = r1.map { s.localPath($0) }; s.ring2.path = r2.map { s.localPath($0) }
+            s.ring1.strokeColor = rgba(243, 228, 204, 0.65 * (1 - rp)); s.ring1.lineWidth = 3 * (1 - rp) + 0.6
+            s.ring2.strokeColor = CGColor(gray: 1, alpha: 0.4 * (1 - rp))
+            // cup: redraw only on the screen it is on
+            let box = CGRect(x: kx - 260 * sc, y: ky - 200 * sc, width: 520 * sc, height: 420 * sc)
+            if s.gRect.intersects(box) {
+                s.cup.isHidden = false
+                s.cup.position = s.local(CGPoint(x: kx, y: ky))
+                s.cup.transform = CATransform3DConcat(CATransform3DMakeScale(sc, sc, 1), CATransform3DMakeRotation(-th, 0, 0, 1))
+                s.cup.opacity = Float(op)
+                s.cupDrawer.reduce = reduce
+                s.cup.setNeedsDisplay()
+            } else { s.cup.isHidden = true }
+            // drops leave the saucer lip and fall in screen space
+            for k in 0..<s.dropBodies.count {
+                let b = s.dropBodies[k], h = s.dropLights[k]
+                if k < sim.drops.count {
+                    let dd = sim.drops[k], a = clampf(1 - (dd.age - 0.28) / 0.34, 0, 1), st = 1 + clampf(dd.vy / 1500, 0, 0.9)
+                    let lp = s.local(CGPoint(x: dd.x, y: dd.y))
+                    b.path = CGPath(ellipseIn: CGRect(x: lp.x - dd.r * 0.82, y: lp.y - dd.r * st, width: dd.r * 1.64, height: dd.r * st * 2), transform: nil)
+                    let hr = max(0.4, dd.r * 0.25)
+                    h.path = CGPath(ellipseIn: CGRect(x: lp.x - dd.r * 0.3 - hr, y: lp.y + dd.r * 0.35 - hr, width: 2 * hr, height: 2 * hr), transform: nil)
+                    b.opacity = Float(a); h.opacity = Float(a); b.isHidden = false; h.isHidden = false
+                } else { b.isHidden = true; h.isHidden = true }
             }
-            for (id, pair) in s.items where !seen.contains(id) { pair.0.removeFromSuperlayer(); s.items[id] = nil }
-            // caption
-            if drag && dEff < Tok.dead {
-                s.caption.isHidden = false
-                s.caption.position = s.local(CGPoint(x: sx, y: sunY + 72 - 4))
-            } else { s.caption.isHidden = true }
-            // label
-            if let lp = labelPos, labelAlpha > 0 {
-                let key = mainLabel + (reduceTransparency ? "s" : "")
-                if s.labelKey != key, step >= 0 || phase == "release" {
-                    if step >= 0 {
-                        let img = TextArt.label(mainLabel, inf: step == 9, sub: "כש-\(host?.aiName ?? "Claude") עובד", solid: reduceTransparency)
-                        s.label.contents = img.layerContents(forContentsScale: s.scale)
-                        s.label.bounds = CGRect(origin: .zero, size: img.size)
-                        s.labelKey = key
-                    }
-                }
-                s.label.isHidden = false
-                // The prototype rotates the pill about its own top-left-anchored centre (CSS transform-origin),
-                // which shifts it off (lx, ly) as it tilts. The design review approved that placement, so it is kept.
-                let hw = s.label.bounds.width / 2, hh = s.label.bounds.height / 2, ra = labelRot * .pi / 180
-                let rx = (hw * cos(ra) - hh * sin(ra)) * labelScale, ry = (hw * sin(ra) + hh * cos(ra)) * labelScale
-                s.label.position = s.local(CGPoint(x: lp.x + hw - rx, y: lp.y + hh - ry))
-                s.label.transform = CATransform3DConcat(CATransform3DMakeScale(labelScale, labelScale, 1), CATransform3DMakeRotation(-labelRot * .pi / 180, 0, 0, 1))
-                s.label.opacity = labelAlpha
-            } else { s.label.isHidden = true }
+            // the time capsule and the dead-zone caption
+            placeCapsule(s, bg: s.capBg, text: s.capText, show: showCap, key: "cap" + (solid ? "s" : "") + "\(side)",
+                         make: { TextArt.text([NSAttributedString(string: "Pull to choose a time", attributes: [.font: TextArt.capFont, .foregroundColor: Palette.nsCreamL])], gap: 0) },
+                         padX: 15, padY: 7, minW: 0, attach: attach, pop: 1, alpha: 1, rise: 0, solid: solid, isCap: true)
+            let m = step >= 0 ? Tok.steps[step].minutes : (commitStep >= 0 ? Tok.steps[commitStep].minutes : 15)
+            placeCapsule(s, bg: s.pillBg, text: s.pillText, show: showPill && (step >= 0 || commitStep >= 0), key: "\(m)|\(ai)|\(solid)|\(side)",
+                         make: { TextArt.text([TextArt.mainLine(m), TextArt.subLine(ai)], gap: 1) },
+                         padX: 19, padY: 9, minW: 136, attach: attach, pop: pop * (drag ? 1 : lerpf(0.9, 1, pd)), alpha: pd,
+                         rise: 7 * (1 - swapE), textAlpha: 0.1 + 0.9 * swapE, solid: solid, isCap: false)
         }
         CATransaction.commit()
     }
 
-    private var labelSizeCache: [String: CGSize] = [:]
-    private func currentLabelSize() -> CGSize {
-        guard step >= 0 else { return CGSize(width: 120, height: 40) }
-        let key = labelMain(step)
-        if let s = labelSizeCache[key] { return s }
-        let s = TextArt.label(key, inf: step == 9, sub: "כש-\(host?.aiName ?? "Claude") עובד", solid: false).size
-        labelSizeCache[key] = s
-        return s
+    /// Sets a capsule's two layers: the glass background (with its bridge) and the text above it.
+    private func placeCapsule(_ s: Scene, bg: CALayer, text: CALayer, show: Bool, key: String, make: () -> NSImage,
+                              padX: CGFloat, padY: CGFloat, minW: CGFloat, attach: CGPoint, pop: CGFloat, alpha: CGFloat,
+                              rise: CGFloat, textAlpha: CGFloat = 1, solid: Bool, isCap: Bool) {
+        guard show, alpha > 0.001 else { bg.isHidden = true; text.isHidden = true; return }
+        let bridgeRight = side < 0   // capsule left of the cup: the bridge points right
+        if (isCap ? s.capKey : s.pillKey) != key {
+            let ti = make()
+            let size = CGSize(width: max(minW, ceil(ti.size.width + 2 * padX)), height: ceil(ti.size.height + 2 * padY + (isCap ? 0 : 1)))
+            let (img, cap) = TextArt.capsule(size: size, bridgeRight: bridgeRight, solid: solid)
+            bg.contents = img.layerContents(forContentsScale: s.scale); bg.bounds = CGRect(origin: .zero, size: img.size)
+            text.contents = ti.layerContents(forContentsScale: s.scale); text.bounds = CGRect(origin: .zero, size: ti.size)
+            if isCap { s.capKey = key; s.capCap = cap } else { s.pillKey = key; s.pillCap = cap }
+        }
+        let cap = isCap ? s.capCap : s.pillCap
+        let w = cap.width, h = cap.height, gap: CGFloat = 12
+        let scr = s.gRect
+        var x = side > 0 ? attach.x + gap : attach.x - gap - w
+        x = clampf(x, scr.minX + 8, scr.maxX - w - 8)
+        let y = clampf(attach.y - h / 2, scr.minY + 36, scr.maxY - h - 8)
+        // scale about the edge that faces the cup
+        let ox = side > 0 ? x : x + w, oy = y + h / 2
+        func sp(_ p: CGPoint) -> CGPoint { return CGPoint(x: ox + (p.x - ox) * pop, y: oy + (p.y - oy) * pop) }
+        let imgMinX = x - cap.minX
+        bg.isHidden = false; text.isHidden = false
+        bg.position = s.local(sp(CGPoint(x: imgMinX + bg.bounds.width / 2, y: y + h / 2)))
+        bg.transform = CATransform3DMakeScale(pop, pop, 1)
+        let tx = x + padX, ty = y + (h - text.bounds.height) / 2 + rise
+        text.position = s.local(sp(CGPoint(x: tx + text.bounds.width / 2, y: ty + text.bounds.height / 2)))
+        text.transform = CATransform3DMakeScale(pop, pop, 1)
+        bg.opacity = Float(alpha); text.opacity = Float(alpha * textAlpha)
     }
 }

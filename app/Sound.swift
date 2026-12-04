@@ -1,7 +1,8 @@
-// Synthesized sounds for the pull (spec 2.8): ratchet tick per step, gulp, snort.
-// Rendered once into PCM buffers with the prototype's recipes (WebAudio semantics), played on AVAudioEngine.
-// The engine is stopped again after a short idle: a running audio engine keeps the audio device busy,
-// and an app that keeps a Mac awake by accident is the one bug this app must not have.
+// Sounds for the pull (spec section 8): a soft struck-glass ping per step on a rising pentatonic ladder,
+// a three-note chime at infinity, and an optional pour whisper (off by default).
+// The pings are rendered once into PCM buffers with the prototype's recipes (WebAudio semantics) and
+// played on AVAudioEngine. The engine is stopped again after a short idle: a running audio engine keeps
+// the audio device busy, and an app that keeps a Mac awake by accident is the one bug this app must not have.
 import AVFoundation
 import AppKit
 
@@ -12,13 +13,21 @@ final class SoundBox {
     private var players: [AVAudioPlayerNode] = []
     private var next = 0
     private let format: AVAudioFormat
-    private var ticks: [[AVAudioPCMBuffer]] = []   // [step][up=1/down=0]
-    private var infTicks: AVAudioPCMBuffer!
-    private var gulpBuf: AVAudioPCMBuffer!
-    private var snortBuf: AVAudioPCMBuffer!
+    private var ticks: [[AVAudioPCMBuffer]] = []   // [step 0...9][down=0 / up=1]
+    private var chimeBuf: AVAudioPCMBuffer!
     private var lastTick: Double = 0
     private var stopWork: DispatchWorkItem?
     private var built = false
+
+    // pour whisper: looped band-passed noise whose gain follows the level velocity (spec 8)
+    private var pourNode: AVAudioSourceNode!
+    private var pourTarget: Float = 0, pourGain: Float = 0, pourFc: Float = 1700, pourFcTarget: Float = 1700
+    private var pourHold = false
+    private var bp = (x1: Float(0), x2: Float(0), y1: Float(0), y2: Float(0)), hp = (x1: Float(0), y1: Float(0)), pink: Float = 0
+    /// Off by default (decided 2026-12-03). `defaults write <bundle id> pourSound -bool true` turns it on.
+    var pourEnabled: Bool { return UserDefaults.standard.bool(forKey: "pourSound") }
+
+    static let PENTA: [Double] = [1046.5, 1174.7, 1318.5, 1568, 1760, 2093, 2349.3, 2637, 3136]
 
     private init() {
         format = AVAudioFormat(standardFormatWithSampleRate: sr, channels: 1)!
@@ -28,34 +37,35 @@ final class SoundBox {
             engine.connect(p, to: engine.mainMixerNode, format: format)
             players.append(p)
         }
+        pourNode = AVAudioSourceNode(format: format) { [unowned self] _, _, frames, abl -> OSStatus in
+            let buf = UnsafeMutableAudioBufferListPointer(abl)[0]
+            let d = buf.mData!.assumingMemoryBound(to: Float.self)
+            self.renderPour(d, Int(frames))
+            return noErr
+        }
+        engine.attach(pourNode)
+        engine.connect(pourNode, to: engine.mainMixerNode, format: format)
     }
 
     private func build() {
         if built { return }
         built = true
-        ticks = (0...9).map { i in [render(0.07) { self.tick($0, i, false, 0) }, render(0.07) { self.tick($0, i, true, 0) }] }
-        infTicks = render(0.3) { buf in for k in 0..<6 { self.tick(buf, 9, true, Double(k) * 0.038) } }
-        gulpBuf = render(0.36) { buf in
-            self.osc(buf, .sine, 300, 110, 0.16, 0.16, 0)
-            self.osc(buf, .sine, 190, 80, 0.12, 0.12, 0.09)
-        }
-        snortBuf = render(0.5) { buf in
-            self.noise(buf, 0.09, 3400, 1300, 0.4, 0, q: 1.4)
-            self.noise(buf, 0.09, 3600, 1300, 0.4, 0.1, q: 1.4)
-            self.noise(buf, 0.17, 4400, 600, 0.75, 0.19, q: 1.4)
-            self.osc(buf, .square, 300, 900, 0.07, 0.05, 0.19)
-            self.osc(buf, .triangle, 520, 1100, 0.2, 0.08, 0.26)
+        ticks = (0...9).map { i in [render(0.2) { self.glassTick($0, i, false, 0) }, render(0.36) { self.glassTick($0, i, true, 0) }] }
+        chimeBuf = render(0.75) { buf in
+            let notes: [Double] = [2093, 2637, 3136]   // C7 E7 G7
+            for k in 0..<3 {
+                let f = notes[k]
+                self.tone(buf, f, 0.55, 0.055, Double(k) * 0.07)
+                self.tone(buf, f * 2.76, 0.12, 0.012, Double(k) * 0.07)
+            }
         }
     }
 
-    /// Synthesize the buffers ahead of the first press (about 300 ms of work), without starting audio.
+    /// Synthesize the buffers ahead of the first press, without starting audio.
     func prepare() { build() }
 
     /// Call on mouse-down so the first tick is not late.
-    func warm() {
-        build()
-        startEngine()
-    }
+    func warm() { build(); startEngine() }
 
     private func startEngine() {
         stopWork?.cancel()
@@ -63,8 +73,12 @@ final class SoundBox {
             do { try engine.start() } catch { return }
             for p in players { p.play() }
         }
+        scheduleStop()
+    }
+    private func scheduleStop() {
         let w = DispatchWorkItem { [weak self] in
             guard let self else { return }
+            if self.pourHold { self.scheduleStop(); return }
             for p in self.players { p.stop() }
             self.engine.stop()
         }
@@ -81,22 +95,53 @@ final class SoundBox {
         p.scheduleBuffer(b, at: nil, options: [], completionHandler: nil)
     }
 
+    /// One ping per step change, rate limited to 30 ms (spec 8).
     func tick(step: Int, up: Bool) {
         build()
         let now = CACurrentMediaTime()
-        if now - lastTick < 0.022 { return }   // rate limit, spec 2.8
+        if now - lastTick < 0.03 { return }
         lastTick = now
         play(ticks[max(0, min(9, step))][up ? 1 : 0])
     }
-    func infinity() { build(); play(infTicks) }
-    func gulp() { build(); play(gulpBuf) }
-    func snort() { build(); play(snortBuf) }
+    func infinity() { build(); play(chimeBuf) }
     func glass() { NSSound(named: "Glass")?.play() }
     func pop() { NSSound(named: "Pop")?.play() }
 
-    // MARK: offline synthesis (WebAudio semantics)
+    /// rate: level velocity (prototype pourUpdate). active false = fade to silence.
+    func pour(rate r0: CGFloat, inf: Bool, active: Bool) {
+        let rate = Float(r0.isFinite ? r0 : 0)
+        let on = active && pourEnabled
+        var g: Float = on ? min(0.034, rate * 0.045) : 0
+        if on && inf { g = max(g, 0.016 + 0.006 * Float(sin(CACurrentMediaTime() * 1000 / 260))) }
+        pourTarget = g.isFinite ? g : 0
+        pourFcTarget = 1500 + rate * 900 + (inf ? 300 : 0)
+        if on && !pourHold { pourHold = true; startEngine() }
+        if !on { pourHold = false }
+    }
 
-    private enum Wave { case sine, triangle, square }
+    private func renderPour(_ d: UnsafeMutablePointer<Float>, _ n: Int) {
+        // gain smoothed with a 60 ms time constant, centre frequency with 80 ms, as WebAudio setTargetAtTime
+        let ag = 1 - expf(-1 / (Float(sr) * 0.06)), af = 1 - expf(-1 / (Float(sr) * 0.08))
+        for i in 0..<n {
+            pourGain += (pourTarget - pourGain) * ag
+            pourFc += (pourFcTarget - pourFc) * af
+            if pourGain < 0.00002 && pourTarget == 0 { d[i] = 0; continue }
+            pink = pink * 0.6 + Float.random(in: -1...1) * 0.4
+            // RBJ band-pass, Q 0.8
+            let w0 = 2 * Float.pi * min(pourFc, Float(sr) * 0.45) / Float(sr), al = sinf(w0) / (2 * 0.8), a0 = 1 + al
+            let x = pink
+            var y = (al / a0) * x + (-al / a0) * bp.x2 - (-2 * cosf(w0) / a0) * bp.y1 - ((1 - al) / a0) * bp.y2
+            if !y.isFinite { y = 0; bp = (0, 0, 0, 0) }
+            bp = (x, bp.x1, y, bp.y1)
+            // one-pole high-pass at 700 Hz
+            let rc = 1 / (2 * Float.pi * 700), dtt = 1 / Float(sr), k = rc / (rc + dtt)
+            let h = k * (hp.y1 + y - hp.x1)
+            hp = (y, h.isFinite ? h : 0)
+            d[i] = hp.y1 * pourGain
+        }
+    }
+
+    // MARK: offline synthesis (WebAudio semantics)
 
     private func render(_ seconds: Double, _ fill: (UnsafeMutablePointer<Float>) -> Void) -> AVAudioPCMBuffer {
         let n = AVAudioFrameCount(seconds * sr)
@@ -105,55 +150,27 @@ final class SoundBox {
         let d = b.floatChannelData![0]
         for i in 0..<Int(n) { d[i] = 0 }
         fill(d)
-        // soft clip, just in case several layers stack
         for i in 0..<Int(n) { d[i] = tanhf(d[i]) }
         return b
     }
 
-    /// exponentialRampToValueAtTime: v0 * (v1/v0)^(t/T), then holds v1.
-    private func expRamp(_ v0: Double, _ v1: Double, _ t: Double, _ T: Double) -> Double {
-        if t >= T { return v1 }
-        return v0 * pow(v1 / v0, t / T)
-    }
-
-    private func osc(_ d: UnsafeMutablePointer<Float>, _ w: Wave, _ f0: Double, _ f1: Double, _ dur: Double, _ g: Double, _ t0: Double, gEnd: Double = 0.0001) {
-        let start = Int(t0 * sr), len = Int(dur * sr)
-        var ph = 0.0
+    /// Prototype tone(): sine, gain 0.0001 -> g in 4 ms -> 0.0001 at dur (exponential ramps).
+    private func tone(_ d: UnsafeMutablePointer<Float>, _ f: Double, _ dur: Double, _ g: Double, _ t0: Double) {
+        let start = Int(t0 * sr), len = Int((dur + 0.02) * sr)
         for i in 0..<len {
             let t = Double(i) / sr
-            let fr = expRamp(f0, f1, t, dur)
-            ph += 2 * .pi * fr / sr
-            let s: Double
-            switch w {
-            case .sine: s = sin(ph)
-            case .square: s = sin(ph) >= 0 ? 1 : -1
-            case .triangle: s = 2 / .pi * asin(sin(ph))
-            }
-            d[start + i] += Float(s * expRamp(g, gEnd, t, dur))
+            let env: Double
+            if t < 0.004 { env = 0.0001 * pow(g / 0.0001, t / 0.004) }
+            else if t < dur { env = g * pow(0.0001 / g, (t - 0.004) / (dur - 0.004)) }
+            else { env = 0 }
+            d[start + i] += Float(sin(2 * .pi * f * t) * env)
         }
     }
 
-    /// Band-passed noise burst (RBJ band-pass, constant 0 dB peak), centre frequency ramped exponentially.
-    private func noise(_ d: UnsafeMutablePointer<Float>, _ dur: Double, _ f0: Double, _ f1: Double, _ g: Double, _ t0: Double, q: Double, gEnd: Double = 0.001) {
-        let start = Int(t0 * sr), len = Int(dur * sr)
-        var x1 = 0.0, x2 = 0.0, y1 = 0.0, y2 = 0.0
-        for i in 0..<len {
-            let t = Double(i) / sr
-            let fc = expRamp(f0, f1, t, dur)
-            let w0 = 2 * .pi * min(fc, sr * 0.45) / sr, alpha = sin(w0) / (2 * q)
-            let a0 = 1 + alpha
-            let b0 = alpha / a0, b2 = -alpha / a0, a1 = -2 * cos(w0) / a0, a2 = (1 - alpha) / a0
-            let x = Double.random(in: -1...1)
-            let y = b0 * x + b2 * x2 - a1 * y1 - a2 * y2
-            x2 = x1; x1 = x; y2 = y1; y1 = y
-            d[start + i] += Float(y * expRamp(g, gEnd, t, dur))
-        }
-    }
-
-    /// Ratchet click: 22 ms band-passed noise + 55 ms triangle thunk falling 18 percent. f = 330 * 2^(i/9 * 1.7).
-    private func tick(_ d: UnsafeMutablePointer<Float>, _ i: Int, _ up: Bool, _ t0: Double) {
-        let f = 330 * pow(2, Double(i) / 9 * 1.7)
-        noise(d, 0.022, f * 3.2, f * 3.2, up ? 0.5 : 0.35, t0, q: 1.2)
-        osc(d, .triangle, f, f * 0.82, 0.055, 0.12, t0, gEnd: 0.0005)
+    /// Struck glass: sine plus two quick partials at 2.76x and 5.4x; hour steps add a fifth after 75 ms.
+    private func glassTick(_ d: UnsafeMutablePointer<Float>, _ i: Int, _ up: Bool, _ t0: Double) {
+        let f = SoundBox.PENTA[max(0, min(8, i))], g = up ? 0.075 : 0.045
+        tone(d, f, 0.16, g, t0); tone(d, f * 2.76, 0.07, g * 0.22, t0); tone(d, f * 5.4, 0.04, g * 0.08, t0)
+        if up && i >= 5 { tone(d, f * 1.5, 0.22, g * 0.4, t0 + 0.075) }
     }
 }
