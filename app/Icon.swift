@@ -1,5 +1,5 @@
-// Menu-bar cup icon, 18 x 18 pt template images. Port of Tal's src/glass-icon.js (one source for the
-// prototype and the exported SVGs): same path strings, same level mapping, same steam wisps.
+// Menu-bar cup icon, 18 x 18 pt template images, drawn from the design's SVG path strings:
+// same paths, same level mapping, same steam wisps.
 import AppKit
 
 enum CupIcon {
@@ -65,7 +65,7 @@ enum CupIcon {
         return img
     }
 
-    // MARK: minutes -> level (prototype posFromMinutes / fracFromMinutes)
+    // MARK: minutes -> level
 
     static let MINS: [CGFloat] = [15, 20, 25, 30, 45, 60, 120, 180, 240]
     static func pos(minutes m: CGFloat) -> CGFloat {

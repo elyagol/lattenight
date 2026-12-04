@@ -5,6 +5,6 @@
 enum Brand {
     static let name = "Claude Awake"
     static let bundleID = "com.elyagol.claude-awake"
-    static let version = "3.0"
+    static let version = "3.0.0"
     static let build = "3"
 }

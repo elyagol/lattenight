@@ -1,10 +1,7 @@
 // The glass coffee cup on its saucer: geometry, the liquid (a few springs per frame), and the drawing.
-// Line-by-line port of the approved prototype (files/02-Design/v3-coffee-glass/src/prototype-src.html:
-// const C, profile(), physics(), drawGlass(), drawRivulets()). Same numbers; where the prototype and
-// spec.md disagree, the prototype wins (it is what was approved by hand) and the difference is noted.
 //
 // Cup space: origin at the rim centre, y down, handle on the +x side. Container space: the 280 x 200
-// box the prototype's #glass element uses, knot at (KX, KY). Mirroring (MIR = -1) flips the handle side.
+// box the cup is drawn in, knot at (KX, KY). Mirroring (MIR = -1) flips the handle side.
 import AppKit
 import QuartzCore
 
@@ -113,8 +110,7 @@ struct Rivulet {
     var dur: CGFloat = 3, spd: CGFloat = 70, w: CGFloat = 2.4, ph: CGFloat = 0, L: CGFloat = 80
 }
 
-/// Prototype const T.pend / T.level / T.slosh. spec.md section 3 lists the swing as zeta .2, gain .003, max .42;
-/// the approved prototype runs zeta .22, gain .0026, max .32. The prototype is what was tried and approved.
+/// Swing, level and slosh constants (tuned by hand: zeta .22, gain .0026, max .32).
 enum Liquid {
     static let pendW: CGFloat = 8.5, pendZ: CGFloat = 0.22, pendKd: CGFloat = 0.0026, pendMax: CGFloat = 0.32
     static let levelK: CGFloat = 70, levelC: CGFloat = 14
@@ -373,7 +369,7 @@ enum CupArt {
         // handle: a glass tube joined to the bowl
         stroke(c, Cup.handle, rgba(50, 28, 14, 0.2), 7.6, cap: .round)
         stroke(c, Cup.handle, CGColor(gray: 1, alpha: 0.28), 6.2, cap: .round)
-        // (the prototype translates after building these two paths, so they land on the tube itself; kept as approved)
+        // (these two paths are not offset: they land on the tube itself, by design)
         stroke(c, Cup.handle, CGColor(gray: 1, alpha: 0.9), 0.9, cap: .round)
         stroke(c, Cup.handle, CGColor(gray: 1, alpha: 0.55), 0.7, cap: .round)
         stroke(c, Cup.handle, CGColor(gray: 1, alpha: 0.2), 2, cap: .round)
@@ -447,7 +443,7 @@ enum CupArt {
                     let p0 = pt(s0), p1 = pt(s1), w = max(0.7, wAt(s1))
                     let seg = CGMutablePath()
                     if pass == 2 {
-                        seg.move(to: p0); seg.addLine(to: p1)   // prototype: the shift comes after the path, so none
+                        seg.move(to: p0); seg.addLine(to: p1)   // not shifted, by design
                         stroke(c, seg, rgba(255, 246, 230, 0.6), max(0.4, w * 0.22), cap: .round)
                     } else {
                         seg.move(to: p0); seg.addLine(to: p1)

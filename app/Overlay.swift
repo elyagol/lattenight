@@ -1,12 +1,11 @@
 // The pull. A cream string runs from the menu bar to the cursor; the cursor holds a glass coffee cup by
 // its handle. The further you pull, the fuller the cup and the longer the Mac may stay awake.
-// Port of the approved prototype (files/02-Design/v3-coffee-glass/src/prototype-src.html, frame()).
-// Scene math runs in one global y-down space ("G": origin at the top-left of the primary screen), like the
-// prototype's page coordinates; each screen's overlay converts G to its own layers.
+// Scene math runs in one global y-down space ("G": origin at the top-left of the primary screen), like page
+// coordinates; each screen's overlay converts G to its own layers.
 import AppKit
 import QuartzCore
 
-// MARK: tokens (spec section 2, prototype const T)
+// MARK: tokens
 
 struct LadderStep { let minutes: Double; let d: CGFloat }
 enum Tok {
@@ -100,7 +99,7 @@ enum TextArt {
         }
     }
 
-    /// The Liquid Glass capsule (spec 5): espresso-tinted, bright 1 pt rim, inner glow, faint prismatic ring,
+    /// The Liquid Glass capsule: espresso-tinted, bright 1 pt rim, inner glow, faint prismatic ring,
     /// and the cream bridge toward the cup. `bridgeRight`: the cup is to the capsule's right.
     /// Returns the image and the capsule rect inside it (the bridge sits outside that rect).
     static func capsule(size: CGSize, bridgeRight: Bool, solid: Bool) -> (NSImage, CGRect) {
@@ -511,7 +510,7 @@ final class DragEngine {
     func tick() {
         guard active else { return }
         let now = clock()
-        // never trust the first timestamp delta: clamp dt to [1 ms, 33 ms] (spec 12)
+        // never trust the first timestamp delta: clamp dt to [1 ms, 33 ms]
         let dt = clampf(CGFloat((now - last) / 1000), 0.001, 0.033)
         last = max(now, last)
         frames += 1

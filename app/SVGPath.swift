@@ -1,5 +1,5 @@
 // Minimal SVG path-data parser -> CGPath. Lets the app draw from the same path strings
-// as Tal's geometry source (src/sun-geometry.js), so the shapes cannot drift from the design.
+// as the design's SVG sources, so the shapes cannot drift from the design.
 // Supports M L H V C S Q T A Z, absolute and relative. Coordinates are SVG (y down);
 // draw into a y-down context.
 import CoreGraphics

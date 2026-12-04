@@ -1,6 +1,6 @@
-// Sounds for the pull (spec section 8): a soft struck-glass ping per step on a rising pentatonic ladder,
+// Sounds for the pull: a soft struck-glass ping per step on a rising pentatonic ladder,
 // a three-note chime at infinity, and an optional pour whisper (off by default).
-// The pings are rendered once into PCM buffers with the prototype's recipes (WebAudio semantics) and
+// The pings are rendered once into PCM buffers with WebAudio-style envelopes and
 // played on AVAudioEngine. The engine is stopped again after a short idle: a running audio engine keeps
 // the audio device busy, and an app that keeps a Mac awake by accident is the one bug this app must not have.
 import AVFoundation
@@ -19,12 +19,12 @@ final class SoundBox {
     private var stopWork: DispatchWorkItem?
     private var built = false
 
-    // pour whisper: looped band-passed noise whose gain follows the level velocity (spec 8)
+    // pour whisper: looped band-passed noise whose gain follows the level velocity
     private var pourNode: AVAudioSourceNode!
     private var pourTarget: Float = 0, pourGain: Float = 0, pourFc: Float = 1700, pourFcTarget: Float = 1700
     private var pourHold = false
     private var bp = (x1: Float(0), x2: Float(0), y1: Float(0), y2: Float(0)), hp = (x1: Float(0), y1: Float(0)), pink: Float = 0
-    /// Off by default (decided 2026-12-03). `defaults write <bundle id> pourSound -bool true` turns it on.
+    /// Off by default. `defaults write <bundle id> pourSound -bool true` turns it on.
     var pourEnabled: Bool { return UserDefaults.standard.bool(forKey: "pourSound") }
 
     static let PENTA: [Double] = [1046.5, 1174.7, 1318.5, 1568, 1760, 2093, 2349.3, 2637, 3136]
@@ -95,7 +95,7 @@ final class SoundBox {
         p.scheduleBuffer(b, at: nil, options: [], completionHandler: nil)
     }
 
-    /// One ping per step change, rate limited to 30 ms (spec 8).
+    /// One ping per step change, rate limited to 30 ms.
     func tick(step: Int, up: Bool) {
         build()
         let now = CACurrentMediaTime()
@@ -107,7 +107,7 @@ final class SoundBox {
     func glass() { NSSound(named: "Glass")?.play() }
     func pop() { NSSound(named: "Pop")?.play() }
 
-    /// rate: level velocity (prototype pourUpdate). active false = fade to silence.
+    /// rate: level velocity. active false = fade to silence.
     func pour(rate r0: CGFloat, inf: Bool, active: Bool) {
         let rate = Float(r0.isFinite ? r0 : 0)
         let on = active && pourEnabled
@@ -154,7 +154,7 @@ final class SoundBox {
         return b
     }
 
-    /// Prototype tone(): sine, gain 0.0001 -> g in 4 ms -> 0.0001 at dur (exponential ramps).
+    /// tone(): sine, gain 0.0001 -> g in 4 ms -> 0.0001 at dur (exponential ramps).
     private func tone(_ d: UnsafeMutablePointer<Float>, _ f: Double, _ dur: Double, _ g: Double, _ t0: Double) {
         let start = Int(t0 * sr), len = Int((dur + 0.02) * sr)
         for i in 0..<len {

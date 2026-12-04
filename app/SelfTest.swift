@@ -127,7 +127,7 @@ enum SelfTest {
         let sc: CGFloat = 2
         let W = Int(crop.width * sc), H = Int(crop.height * sc)
         guard let ctx = CGContext(data: nil, width: W, height: H, bitsPerComponent: 8, bytesPerRow: 0, space: sRGB, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return }
-        // desktop stand-in, like the prototype's light and dark wallpapers
+        // desktop stand-in, light and dark wallpapers
         let g = grad(dark ? [(0, hex(0x1B1511)), (1, hex(0x0F0C0A))] : [(0, hex(0xECE4DA)), (1, hex(0xCDBCA8))])
         ctx.drawLinearGradient(g, start: .zero, end: CGPoint(x: W, y: H), options: [])
         ctx.scaleBy(x: sc, y: sc)
@@ -197,7 +197,7 @@ enum SelfTest {
             e2.abortHint()
             check(!e2.active && h2.committed.isEmpty, "a real press stops the hint at once")
         }
-        // 4) first frame with a timestamp before the last one (the prototype's NaN trap): stays finite
+        // 4) first frame with a timestamp before the last one (the NaN trap): stays finite
         do {
             let host = TestHost(), e = makeEngine(host, clock: clk)
             e.hint(iconG: icon)

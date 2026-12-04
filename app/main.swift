@@ -13,7 +13,8 @@ let env = ProcessInfo.processInfo.environment
 let home = FileManager.default.homeDirectoryForCurrentUser.path
 var flagDir = env["AWAKE_FLAGDIR"] ?? (home + "/Library/Application Support/ClaudeLidAwake")
 let daemonPlist = "/Library/LaunchDaemons/com.elyagol.claude-lid-awake.plist"
-let daemonScript = "/usr/local/libexec/claude-lid-awake.sh"
+/// Read only (to learn what the installed watcher supports). AWAKE_WATCHER points a developer run at another copy.
+let daemonScript = env["AWAKE_WATCHER"] ?? "/usr/local/libexec/claude-lid-awake.sh"
 let statePath = "/var/run/claude-lid-awake.state"
 /// Developer runs can keep their settings apart from the installed app's (AWAKE_DEFAULTS=<suite name>).
 var defaults: UserDefaults = env["AWAKE_DEFAULTS"].flatMap { UserDefaults(suiteName: $0) } ?? .standard
@@ -43,7 +44,7 @@ let gpt = Target(key: "gpt", title: "GPT (ChatGPT, Codex)", short: "GPT", proces
 
 // MARK: menu controls
 
-/// Toggle in the studio's glass language: frosted capsule, espresso inner track when on, a clear glass knob.
+/// Glass toggle: frosted capsule, espresso inner track when on, a clear glass knob.
 final class GlassSwitch: NSView {
     var isOn: Bool { didSet { update(animated: true) } }
     var isEnabledSwitch = true { didSet { alphaValue = isEnabledSwitch ? 1 : 0.4 } }
@@ -97,7 +98,7 @@ final class GlassSwitch: NSView {
     }
 }
 
-/// One duration chip in the menu (spec 7 item 3). A real button for VoiceOver.
+/// One duration chip in the menu. A real button for VoiceOver.
 final class Chip: NSView {
     let title: String
     let current: Bool
@@ -151,30 +152,11 @@ final class Chip: NSView {
     }
 }
 
-/// One line per press to ~/Library/Logs/<name>/press.log (capped), so a single real attempt on a
-/// Mac we cannot drive shows how the press arrived: how late, with the button still down or not.
-enum PressLog {
-    static let url: URL = {
-        let d = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/" + Brand.name)
-        try? FileManager.default.createDirectory(at: d, withIntermediateDirectories: true)
-        return d.appendingPathComponent("press.log")
-    }()
-    static func line(_ s: String) {
-        let f = DateFormatter(); f.dateFormat = "HH:mm:ss.SSS"
-        let text = f.string(from: Date()) + " " + s + "\n"
-        if let a = try? FileManager.default.attributesOfItem(atPath: url.path), (a[.size] as? Int ?? 0) > 200_000 {
-            try? FileManager.default.removeItem(at: url)
-        }
-        if let h = try? FileHandle(forWritingTo: url) { h.seekToEndOfFile(); h.write(text.data(using: .utf8)!); try? h.close() }
-        else { try? text.data(using: .utf8)!.write(to: url) }
-    }
-}
-
 /// The press on the status item. Left press + move past the slop = the pull (the main interaction).
 /// A left press that never moves only nudges (the cup shows how to pull). It never toggles anything.
 /// Right-click or Control-click opens the menu.
 /// Two input paths feed one state machine, because on some menu bars the item's own mouseDown only
-/// arrives after the button is already up (2026-12-02: every press acted as a click):
+/// arrives after the button is already up:
 ///  - the view's own mouseDown, which then owns the press with an event-tracking loop;
 ///  - a global mouse monitor, which sees the press in real time when the system routes it elsewhere first.
 final class StatusTracker: NSView {
@@ -203,7 +185,6 @@ final class StatusTracker: NSView {
         case .leftMouseDown:
             guard downAt == nil, let r = iconRectCocoa(), r.insetBy(dx: -2, dy: -2).contains(p) else { return }
             if e.modifierFlags.contains(.control) || !app.installed { return }
-            PressLog.line("monitor down at \(Int(p.x)),\(Int(p.y))")
             viaMonitor = true
             start(GSpace.fromCocoa(p))
         case .leftMouseDragged:
@@ -224,7 +205,6 @@ final class StatusTracker: NSView {
     override func mouseDown(with e: NSEvent) {
         let age = ProcessInfo.processInfo.systemUptime - e.timestamp
         let held = (NSEvent.pressedMouseButtons & 1) != 0
-        PressLog.line(String(format: "view down age %.0f ms, button %@, monitor %@", age * 1000, held ? "down" : "up", viaMonitor ? "yes" : "no"))
         if viaMonitor { return }                                   // the monitor already owns this press
         if ProcessInfo.processInfo.systemUptime - lastFinish < 0.4 { return }   // late echo of a press the monitor finished
         if e.modifierFlags.contains(.control) || app?.installed == false { app?.openMenu(); return }
@@ -246,7 +226,6 @@ final class StatusTracker: NSView {
         if !dragging && hypot(g.x - d0.x, g.y - d0.y) > Tok.slop {
             dragging = true
             app.item.button?.highlight(false)
-            PressLog.line("drag began")
             app.drag.begin(iconG: app.iconCenterG(), mouseG: g)
         }
         if dragging { app.drag.move(to: g) }
@@ -259,10 +238,8 @@ final class StatusTracker: NSView {
         app.item.button?.highlight(false)
         if dragging {
             dragging = false
-            PressLog.line("drag released")
             app.drag.release()
         } else {
-            PressLog.line("plain click -> nudge")
             DispatchQueue.main.async { app.showHint() }
         }
     }
@@ -466,7 +443,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, DragHo
         dbg("menu opened")
         item.button?.performClick(nil)
     }
-    func menuDidClose(_ m: NSMenu) { item.menu = nil; statusItemRow = nil }
+    func menuDidClose(_ m: NSMenu) { item.menu = nil; statusItemRow = nil; statusLabel = nil }
 
     func showHint() {
         guard !drag.active, item.button?.window != nil, installed else { return }
@@ -598,7 +575,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, DragHo
     func menuNeedsUpdate(_ m: NSMenu) {
         m.removeAllItems()
         let a = run("/usr/bin/pmset", ["-g", "assertions"])
-        let s = NSMenuItem(title: statusLine(a), action: nil, keyEquivalent: ""); s.isEnabled = false
+        let s = NSMenuItem(); s.view = statusRow(statusLine(a))
         statusItemRow = s
         m.addItem(s)
         m.addItem(.separator())
@@ -607,7 +584,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, DragHo
             let r1 = NSMenuItem(); r1.view = switchRow(claude, enabled: true, note: "Even with the lid closed")
             m.addItem(r1)
             let r2 = NSMenuItem()
-            r2.view = switchRow(gpt, enabled: supportsGPT, note: supportsGPT ? "While ChatGPT or Codex work in the background" : "Needs a small update - see below")
+            r2.view = switchRow(gpt, enabled: supportsGPT, note: supportsGPT ? "While ChatGPT or Codex work" : "Needs a small update - see below")
             m.addItem(r2)
             m.addItem(.separator())
             let d = NSMenuItem(); d.view = durationRow()
@@ -646,6 +623,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, DragHo
 
     static let rowW: CGFloat = 340
 
+    /// Captions and sub-captions use the normal label colour: secondaryLabelColor measured about 3.9:1 at
+    /// 11 pt on the light menu, and a disabled menu item about 1.9:1.
+    static let captionColor = NSColor.labelColor
+    var statusLabel: NSTextField?
+    /// The status line at the top of the menu: plain text, not a disabled item, so it stays readable.
+    func statusRow(_ text: String) -> NSView {
+        let W = AppDelegate.rowW
+        let l = NSTextField(wrappingLabelWithString: text)
+        l.font = .systemFont(ofSize: 13); l.textColor = AppDelegate.captionColor
+        l.preferredMaxLayoutWidth = W - 36
+        let h = max(18, ceil(l.fittingSize.height))
+        let v = NSView(frame: NSRect(x: 0, y: 0, width: W, height: h + 8))
+        l.frame = NSRect(x: 18, y: 4, width: W - 36, height: h)
+        v.addSubview(l); statusLabel = l
+        v.setAccessibilityElement(false)
+        return v
+    }
+
     func switchRow(_ t: Target, enabled: Bool, note: String) -> NSView {
         let W = AppDelegate.rowW
         let v = NSView(frame: NSRect(x: 0, y: 0, width: W, height: 44))
@@ -658,7 +653,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, DragHo
         title.textColor = enabled ? .labelColor : .disabledControlTextColor
         title.frame = NSRect(x: 18, y: 20, width: W - 100, height: 18)
         let sub = NSTextField(labelWithString: note)
-        sub.font = .systemFont(ofSize: 11); sub.textColor = .secondaryLabelColor
+        sub.font = .systemFont(ofSize: 11); sub.textColor = AppDelegate.captionColor
         sub.lineBreakMode = .byTruncatingTail
         sub.frame = NSRect(x: 18, y: 4, width: W - 100, height: 15)
         v.addSubview(title); v.addSubview(sub); v.addSubview(sw)
@@ -671,11 +666,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, DragHo
         setWatching(t, on)
         if on { SoundBox.shared.glass() } else { SoundBox.shared.pop() }
         dbg("switch \(t.key) -> \(on); armedEnd before \(String(describing: before)) after \(String(describing: armedEnd))")
-        statusItemRow?.title = statusLine(run("/usr/bin/pmset", ["-g", "assertions"]))
+        statusLabel?.stringValue = statusLine(run("/usr/bin/pmset", ["-g", "assertions"]))
         refreshIcon(force: true)
     }
 
-    /// Caption + ten chips + Off, left to right (spec 7 item 3). The accessible route to every duration.
+    /// Caption + ten chips + Off, left to right. The accessible route to every duration.
     func durationRow() -> NSView {
         let width = AppDelegate.rowW, padX: CGFloat = 14, gap: CGFloat = 5
         let on = armed
@@ -699,7 +694,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, DragHo
         let h = 4 + capH + CGFloat(rows.count) * rowH + CGFloat(rows.count - 1) * gap + 6
         let v = NSView(frame: NSRect(x: 0, y: 0, width: width, height: h))
         let cap = NSTextField(labelWithString: "Stay awake for... (only while the AI works)")
-        cap.font = .systemFont(ofSize: 11); cap.textColor = .secondaryLabelColor
+        cap.font = .systemFont(ofSize: 11); cap.textColor = AppDelegate.captionColor
         cap.frame = NSRect(x: padX + 2, y: h - 4 - capH + 2, width: width - 2 * padX - 2, height: 16)
         v.addSubview(cap)
         var y = h - 4 - capH - rowH
@@ -763,6 +758,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, DragHo
         let c = iconCenterG()
         FileHandle.standardError.write("icon centre G \(c)\n".data(using: .utf8)!)
         if spec.hasPrefix("events") { eventsDemo(spec); return }
+        if spec.hasPrefix("menu-png") { menuPNG(spec); return }
         if spec == "switch" {
             dbg("armed=\(armed) end=\(String(describing: armedEnd)) watch claude=\(watching(claude)) gpt=\(watching(gpt))")
             switchChanged(claude, false)
@@ -794,6 +790,55 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, DragHo
             let e = CGFloat(min(1, t / pullMs)), d = dist * (1 - (1 - e) * (1 - e))
             return CGPoint(x: a.x - sin(ang) * d, y: a.y + cos(ang) * d)
         }
+    }
+
+    /// "menu-png,<path>,<dark 0|1>": the menu's own rows drawn offscreen on a plain menu-coloured card,
+    /// for docs and contrast checks when the screen cannot be captured. Not pixel-identical to the system menu.
+    func menuPNG(_ spec: String) {
+        let parts = spec.split(separator: ",").map(String.init)
+        guard parts.count >= 2 else { return }
+        let dark = parts.count > 2 && parts[2] == "1"
+        NSApp.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
+        let m = NSMenu(); menuNeedsUpdate(m)
+        let font = NSFont.menuFont(ofSize: 13)
+        let textW = m.items.filter { $0.view == nil && !$0.isSeparatorItem }.map { ($0.title as NSString).size(withAttributes: [.font: font]).width + 48 }.max() ?? 0
+        let W = max(AppDelegate.rowW, ceil(textW)), pad: CGFloat = 6
+        var rows: [(NSMenuItem, CGFloat)] = []
+        for it in m.items { rows.append((it, it.isSeparatorItem ? 11 : (it.view?.frame.height ?? 22))) }
+        let H = rows.reduce(0) { $0 + $1.1 } + 2 * pad
+        let s: CGFloat = 2
+        guard let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: Int(W * s), pixelsHigh: Int(H * s), bitsPerSample: 8,
+                                         samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0) else { return }
+        rep.size = NSSize(width: W, height: H)
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
+        NSApp.effectiveAppearance.performAsCurrentDrawingAppearance {
+            (dark ? NSColor(white: 0.16, alpha: 1) : NSColor(white: 0.95, alpha: 1)).setFill()
+            NSBezierPath(roundedRect: NSRect(x: 0, y: 0, width: W, height: H), xRadius: 10, yRadius: 10).fill()
+            var y = H - pad
+            for (it, h) in rows {
+                y -= h
+                if it.isSeparatorItem {
+                    NSColor.separatorColor.setFill(); NSRect(x: 14, y: y + 5, width: W - 28, height: 1).fill()
+                } else if let v = it.view {
+                    v.appearance = NSApp.effectiveAppearance
+                    v.layoutSubtreeIfNeeded()
+                    let ctx = NSGraphicsContext.current!
+                    ctx.saveGraphicsState()
+                    let t = NSAffineTransform(); t.translateX(by: 0, yBy: y); t.concat()
+                    v.displayIgnoringOpacity(v.bounds, in: ctx)
+                    ctx.restoreGraphicsState()
+                } else {
+                    let attrs: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: NSColor.labelColor]
+                    if it.state == .on { ("\u{2713}" as NSString).draw(at: NSPoint(x: 8, y: y + 3), withAttributes: attrs) }
+                    (it.title as NSString).draw(at: NSPoint(x: 24, y: y + 3), withAttributes: attrs)
+                }
+            }
+        }
+        NSGraphicsContext.restoreGraphicsState()
+        try? rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: parts[1]))
+        dbg("menu png written")
+        NSApp.terminate(nil)
     }
 
     func eventsDemo(_ spec: String) {

@@ -1,17 +1,15 @@
 # Claude Awake
 
-A macOS menu-bar sun that keeps your Mac working with the lid closed, but only while an AI app you chose (Claude, ChatGPT or Codex) is actually working, and only for as long as you choose.
+A small glass coffee cup in the macOS menu bar that keeps your Mac working with the lid closed, but only while an AI app you chose (Claude, ChatGPT or Codex) is actually working, and only for as long as you choose.
 Everything else sleeps normally, and sleep comes back on its own on low battery or a thermal warning.
 
-Pull the string down from the sun to pick how long:
+Pull the cup down from the menu bar to pick how long. The further you pull, the fuller the cup:
 
-![Pulling the string from the sun to 2 hours](docs/pull.png)
+![Pulling the coffee cup down to 2 hours](docs/pull.png)
 
-Or click it for the menu:
+Right-click the cup for the menu:
 
 ![The Claude Awake menu](docs/menu.png)
-
-> The menu is in Hebrew. A translation of every item is in [The menu](#the-menu) below.
 
 ## Requirements
 
@@ -24,7 +22,7 @@ Or click it for the menu:
 
 ### Option A: download the release
 
-1. Download `Claude-Awake-v2.0.0.zip` from the [latest release](https://github.com/elyagol/claude-awake/releases/latest) and unzip it.
+1. Download `Claude-Awake-v3.0.0.zip` from the [latest release](https://github.com/elyagol/claude-awake/releases/latest) and unzip it.
 2. Move `Claude Awake.app` to `/Applications`.
 3. The app is **unsigned** (ad-hoc signed, not notarized by Apple), so macOS will block it the first time. Pick one:
    - **Terminal, one line (simplest):**
@@ -36,7 +34,7 @@ Or click it for the menu:
    - **macOS 15 and later:** open the app once, close the warning, then go to **System Settings > Privacy & Security**, scroll down and click **Open Anyway**.
 
    If you used one of the last two options and the installer window is blocked later, run the Terminal line above. It clears the flag for the scripts inside the app too.
-4. A moon or warning icon appears in the menu bar. Click it and choose **התקן** ("Install"). A Terminal window opens and asks for your Mac password once.
+4. A warning icon appears in the menu bar. Right-click it and choose **Install (once, asks for your password)**. A Terminal window opens and asks for your Mac password once.
 
 ### Option B: build from source
 
@@ -49,7 +47,38 @@ cd claude-awake
 open "Claude Awake.app"
 ```
 
-Then click the menu-bar icon and choose **התקן** ("Install"). You can move the built app to `/Applications` afterwards; the install and uninstall scripts are copied inside the app.
+Then right-click the menu-bar icon and choose **Install**. You can move the built app to `/Applications` afterwards; the install and uninstall scripts are copied inside the app.
+
+## Using it
+
+**Pull.** Press the cup in the menu bar and drag down. It hangs from a string by its handle and fills as you pull. Each notch is a time: 15, 20, 25, 30, 45 minutes, 1, 2, 3, 4 hours, then ∞ (no limit), and the label beside the cup shows which one. Let go to choose it. Drag back up past the menu bar, or press Esc, to cancel. Swing it sideways and the coffee sloshes; at ∞ it overflows.
+
+**Click.** A single click only shows how to pull (the cup nudges down by itself). It never switches anything on or off.
+
+**Right-click** (or Control-click) opens the menu:
+
+| Item | What it does |
+|---|---|
+| Status line | Off, on until a time, or which AI is working right now |
+| Claude / GPT (ChatGPT, Codex) | Which AI apps count as "working". These switches never change the time you picked |
+| Stay awake for... | 15 min to 4 hr, ∞ and Off. Choosing one applies it right away |
+| Install / Update to turn on the timer and GPT | Shown only when the watcher is missing or older than v3 |
+| Open automatically when the Mac starts | Open at login |
+| Show time left in the menu bar | The time text beside the cup |
+| Remove tool | Runs the uninstaller |
+| Close widget | Quits the menu-bar app |
+
+**The menu-bar cup:** empty = off, your Mac sleeps normally. Filled = on; the level burns down as the time runs out, with the time left beside it. Full and steaming = ∞, no time limit. Warning triangle = not installed yet.
+
+**The time limit** is a window on the clock, starting when you let go. Inside it the Mac is held awake only while the chosen AI is working; when it ends, everything turns off.
+
+**Sounds.** A soft glass tick at each notch and a chime at ∞; a glass sound when you choose a time. A quiet pouring sound while you pull is off by default. To turn it on:
+
+```bash
+defaults write com.elyagol.claude-awake pourSound -bool true
+```
+
+**Updating from v1 or v2:** the timer and the GPT switch need the newer watcher. If the menu shows **Update to turn on the timer and GPT**, click it once; a Terminal window asks for your password one time. A fresh install already has it. Your previous choice is kept.
 
 ## How it works
 
@@ -70,33 +99,9 @@ The watcher lets the Mac sleep again, even while an AI app is working, when:
 
 When the watcher is stopped or uninstalled it always sets `disablesleep` back to `0`.
 
-## The menu
-
-| Hebrew | English |
-|---|---|
-| כבוי - המחשב נרדם כרגיל | Off: the Mac sleeps normally |
-| דלוק עד ... - ער רק כש-... עובד | On until ...: awake only while ... is working |
-| Claude / GPT (ChatGPT, Codex) | The two switches: which AI apps count |
-| ער עד... (רק כל עוד ה-AI עובד) | Awake until... (only while the AI is working) |
-| 15 דק׳ ... 4 שעות, ∞, כבוי | The durations. Choosing one applies it right away. ∞ = no time limit, כבוי = off |
-| התקן (פעם אחת, מבקש סיסמה) | Install (once, asks for your password) |
-| עדכן כדי להפעיל את הטיימר ואת GPT (מבקש סיסמה פעם אחת) | Update to enable the timer and GPT (asks for your password once) |
-| פתח אוטומטית בהפעלת המחשב | Open at login |
-| הצג זמן שנותר בסרגל | Show time left in the menu bar |
-| הצג רמז | Show the hint again |
-| סגור את הווידג'ט | Quit the widget |
-
-**Using it:** press the icon and drag down to pull the string. Each notch is a duration (15, 20, 25, 30, 45 minutes, 1, 2, 3, 4 hours, then ∞); let go to choose it. The sun gets its caffeine on the way down: a coffee at 1 hour, a big fountain cup at 2, an energy drink at 3, and at ∞ a line it snorts. Drag back up to cancel, or press Esc. A plain click, a right-click or a Control-click opens the menu. A click never switches anything on or off by itself.
-
-**The time limit** is a window on the clock, starting when you let go. Inside it the Mac is held awake only while the chosen AI is working; when it ends, everything turns off.
-
-**Updating from v1:** the timer and the GPT switch need the newer watcher. If the menu shows **עדכן כדי להפעיל את הטיימר ואת GPT** ("Update to enable the timer and GPT"), click it once; a Terminal window asks for your password one time. A fresh install already has it.
-
-**Icons:** moon = off. Sun with closed eyes = on, waiting. Sun with open eyes = an AI app is working and the Mac is being kept awake. The rays burn down as the time runs out. Warning triangle = not installed yet.
-
 ## Uninstall
 
-Run `uninstall.command`: double-click it in this repo, or find it inside the app (right-click `Claude Awake.app` > Show Package Contents > Contents > Resources). It asks for your password once. It removes the LaunchDaemon and the watcher script, and restores normal sleep (`pmset -a disablesleep 0`). Then quit the app and delete `Claude Awake.app`.
+Choose **Remove tool** in the menu, or run `uninstall.command`: double-click it in this repo, or find it inside the app (right-click `Claude Awake.app` > Show Package Contents > Contents > Resources). It asks for your password once. It removes the LaunchDaemon and the watcher script, and restores normal sleep (`pmset -a disablesleep 0`). Then quit the app and delete `Claude Awake.app`.
 
 To remove the switch files too:
 
@@ -109,44 +114,6 @@ rm -rf ~/Library/Application\ Support/ClaudeLidAwake
 Running with the lid closed means less airflow, and a Mac kept awake inside a bag or a closed sleeve can get hot. Use it on a desk or another open, hard surface. The tool lets the Mac sleep on a thermal warning, but it cannot see how the Mac is being carried. Use at your own risk; see [LICENSE](LICENSE).
 
 Not affiliated with Anthropic or OpenAI. Claude, ChatGPT and Codex are trademarks of their owners.
-
----
-
-## בעברית
-
-שמש בשורת התפריטים של המק, שמשאירה את המחשב עובד עם מכסה סגור, רק כל עוד אפליקציית AI שבחרת (Claude, ChatGPT או Codex) באמת עובדת, ורק לזמן שבחרת.
-כל השאר נרדם כרגיל, והשינה חוזרת לבד כשהסוללה נמוכה או כשהמחשב מתחמם.
-
-**דרישות:** macOS 13 ומעלה, Apple Silicon או Intel, וחשבון מנהל (הסיסמה נדרשת פעם אחת).
-
-**התקנה מהגרסה המוכנה:**
-
-1. מורידים את `Claude-Awake-v2.0.0.zip` מ[דף הגרסאות](https://github.com/elyagol/claude-awake/releases/latest) ופותחים.
-2. מעבירים את `Claude Awake.app` לתיקיית Applications.
-3. האפליקציה לא חתומה אצל Apple, ולכן macOS יחסום אותה בפעם הראשונה. הדרך הפשוטה: להריץ בטרמינל את השורה הבאה, ואז לפתוח כרגיל:
-   ```bash
-   xattr -dr com.apple.quarantine "/Applications/Claude Awake.app"
-   ```
-   אפשר גם: ב-macOS 13 ו-14, קליק ימני על האפליקציה ואז "פתח". ב-macOS 15 ומעלה, הגדרות המערכת > פרטיות ואבטחה > "פתח בכל זאת".
-4. לוחצים על האייקון בשורת התפריטים ובוחרים "התקן". נפתח חלון טרמינל שמבקש את סיסמת המק פעם אחת.
-
-**התקנה מקוד המקור:** `./app/build.sh` ואז `open "Claude Awake.app"`, בלי אזהרת אבטחה.
-
-**איך זה עובד:** כש-Claude או ChatGPT עובדים, הם מחזיקים "נעילת שינה" של macOS. סקריפט קטן רץ כשירות מערכת (LaunchDaemon) ובודק כל 10 שניות אם אפליקציה שהדלקת מחזיקה נעילה כזו. אם כן, הוא מריץ `pmset -a disablesleep 1` והמחשב נשאר ער גם עם מכסה סגור. כשהעבודה נגמרת, הוא מחזיר את השינה הרגילה. הסיסמה נדרשת פעם אחת כי רק מנהל מערכת יכול לשנות את ההגדרה הזו.
-
-**כללי בטיחות:** המחשב חוזר להירדם, גם באמצע עבודה, כשהוא על סוללה מתחת ל-20%, או כש-macOS מדווח על אזהרת חום.
-
-**שימוש:** לוחצים על השמש וגוררים למטה כדי למשוך את החוט. כל שנתה היא משך זמן (15, 20, 25, 30, 45 דקות, 1, 2, 3, 4 שעות, ואז ∞), ועוזבים כדי לבחור. בדרך השמש מקבלת קפאין: קפה בשעה, כוס שתייה גדולה בשעתיים, משקה אנרגיה בשלוש, וב-∞ שורה שהיא מסניפה. גרירה חזרה למעלה או Esc מבטלים. לחיצה רגילה או קליק ימני פותחים את התפריט, ושם אפשר גם לבחור זמן או "כבוי". לחיצה לא מדליקה ולא מכבה כלום בעצמה.
-
-**הטיימר:** "עד X" הוא חלון זמן לפי השעון, מהרגע שעוזבים את החוט. בתוכו המחשב נשאר ער רק כל עוד ה-AI שבחרת עובד, ובסוף החלון הכול נכבה. בתפריט: מתגים ל-Claude ול-GPT, כפתורי זמן שחלים מיד, ו"כבוי" ליד ה-∞.
-
-**סמלים:** ירח = כבוי. שמש עם עיניים עצומות = דלוק, ממתין. שמש עם עיניים פקוחות = AI עובד והמחשב ער. הקרניים נשרפות ככל שהזמן אוזל.
-
-**עדכון מגרסה 1:** הטיימר ומתג ה-GPT צריכים את השירות החדש. אם בתפריט מופיע "עדכן כדי להפעיל את הטיימר ואת GPT", לוחצים עליו פעם אחת, וחלון טרמינל מבקש את הסיסמה פעם אחת. בהתקנה חדשה זה כבר בפנים.
-
-**הסרה:** מריצים את `uninstall.command` (לחיצה כפולה עליו בתיקייה של הקוד, או בתוך האפליקציה: קליק ימני על `Claude Awake.app` > הצג את תוכן החבילה > Contents > Resources). הוא מבקש סיסמה פעם אחת, מוחק את השירות ומחזיר שינה רגילה.
-
-**הסתייגות:** מחשב ער עם מכסה סגור בתוך תיק עלול להתחמם. השתמשו בו על משטח פתוח וקשיח. השימוש באחריותכם.
 
 ## License
 
