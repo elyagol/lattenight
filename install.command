@@ -3,7 +3,7 @@
 SRC="$(cd "$(dirname "$0")" && pwd)"
 FLAGDIR="$HOME/Library/Application Support/ClaudeLidAwake"
 mkdir -p "$FLAGDIR"
-echo "Installing Claude lid-awake (needs your Mac password)..."
+echo "Installing the Latte Night background helper (needs your Mac password)..."
 sudo mkdir -p /usr/local/libexec
 sed "s|__FLAGDIR__|$FLAGDIR|" "$SRC/watch.sh" > /tmp/claude-lid-awake.sh
 sudo install -o root -g wheel -m 755 /tmp/claude-lid-awake.sh /usr/local/libexec/claude-lid-awake.sh

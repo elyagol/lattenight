@@ -9,7 +9,7 @@ brand() { sed -n "s/^ *static let $1 = \"\(.*\)\"/\1/p" app/Brand.swift; }
 NAME="$(brand name)"; BID="$(brand bundleID)"; VER="$(brand version)"; BLD="$(brand build)"
 [ -n "$NAME" ] && [ -n "$BID" ] && [ -n "$VER" ] || { echo "could not read app/Brand.swift"; exit 1; }
 APP="$NAME.app"
-EXE="ClaudeAwake"
+EXE="${NAME// /}"   # executable: the name without spaces
 rm -rf "$APP"; mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 TMP="$(mktemp -d)"
 SRC=(app/main.swift app/Brand.swift app/Overlay.swift app/Cup.swift app/Icon.swift app/SVGPath.swift app/Sound.swift app/SelfTest.swift)

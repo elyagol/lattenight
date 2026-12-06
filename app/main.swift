@@ -1,4 +1,4 @@
-// Claude Awake v3 - menu-bar coffee cup for claude-lid-awake.
+// Latte Night v3 - menu-bar coffee cup for the claude-lid-awake watcher.
 // Pull a glass coffee cup down from the menu bar to choose a time. While that time runs, the Mac may stay
 // awake with the lid closed, but only while an AI you chose (Claude, GPT) is actually working.
 //
@@ -358,6 +358,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, DragHo
             }
         }
     }
+    /// The app was called Claude Awake (bundle com.elyagol.claude-awake) up to v3. On the first run under the
+    /// new name, carry its settings over, so a renamed app keeps the user's choices.
+    func migratePrefs() {
+        guard defaults === UserDefaults.standard, Brand.bundleID != Brand.legacyBundleID,
+              !defaults.bool(forKey: "prefsMigrated"), let old = UserDefaults(suiteName: Brand.legacyBundleID) else { return }
+        for k in ["armedEnd", "timerTotalSec", "lastDuration", "watch.claude", "watch.gpt", "showRemaining", "pourSound"]
+            where defaults.object(forKey: k) == nil {
+            if let v = old.object(forKey: k) { defaults.set(v, forKey: k) }
+        }
+        defaults.set(true, forKey: "prefsMigrated")
+    }
     /// First run after v2: adopt a window and switch choices that v2 left in the flag files.
     func migrateFromFlags() {
         guard defaults.object(forKey: "armedEnd") == nil else { return }
@@ -388,6 +399,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, DragHo
             b.addSubview(tracker)
             tracker.installMonitor()
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { SoundBox.shared.prepare() }
+        }
+        migratePrefs()
+        // set up once by the installer when the old app opened at login: the new name takes its place
+        if CommandLine.arguments.contains("--open-at-login") && SMAppService.mainApp.status != .enabled {
+            try? SMAppService.mainApp.register()
         }
         migrateFromFlags()
         // A timer found already expired at launch ends silently.
@@ -633,12 +649,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, DragHo
         let l = NSTextField(wrappingLabelWithString: text)
         l.font = .systemFont(ofSize: 13); l.textColor = AppDelegate.captionColor
         l.preferredMaxLayoutWidth = W - 36
-        let h = max(18, ceil(l.fittingSize.height))
-        let v = NSView(frame: NSRect(x: 0, y: 0, width: W, height: h + 8))
-        l.frame = NSRect(x: 18, y: 4, width: W - 36, height: h)
+        // always room for two lines: the text can grow while the menu is open (a switch, an AI starting)
+        l.stringValue = "Ag\nAg"
+        let two = ceil(l.fittingSize.height)
+        let v = NSView(frame: NSRect(x: 0, y: 0, width: W, height: two + 8))
         v.addSubview(l); statusLabel = l
+        setStatus(text)
         v.setAccessibilityElement(false)
         return v
+    }
+
+    /// Sets the status text and centres it vertically in its two-line row.
+    func setStatus(_ text: String) {
+        guard let l = statusLabel, let v = l.superview else { return }
+        l.stringValue = text
+        let h = min(v.bounds.height - 8, ceil(l.fittingSize.height))
+        l.frame = NSRect(x: 18, y: (v.bounds.height - h) / 2, width: v.bounds.width - 36, height: h)
     }
 
     func switchRow(_ t: Target, enabled: Bool, note: String) -> NSView {
@@ -666,7 +692,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, DragHo
         setWatching(t, on)
         if on { SoundBox.shared.glass() } else { SoundBox.shared.pop() }
         dbg("switch \(t.key) -> \(on); armedEnd before \(String(describing: before)) after \(String(describing: armedEnd))")
-        statusLabel?.stringValue = statusLine(run("/usr/bin/pmset", ["-g", "assertions"]))
+        setStatus(statusLine(run("/usr/bin/pmset", ["-g", "assertions"])))
         refreshIcon(force: true)
     }
 

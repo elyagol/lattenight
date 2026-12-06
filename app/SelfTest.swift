@@ -1,4 +1,4 @@
-// Developer self-test: `ClaudeAwake --selftest <outdir>`.
+// Developer self-test: `LatteNight --selftest <outdir>`.
 // Logic checks (ladder, hysteresis, level mapping, labels, the AI switches never touching the time,
 // commit/cancel, physics staying finite) plus frozen frames of the real overlay layers rendered to PNG,
 // and the menu-bar icon set. Never runs in normal use.
@@ -28,9 +28,24 @@ enum SelfTest {
         try? FileManager.default.createDirectory(atPath: out, withIntermediateDirectories: true)
         logic()
         switches(out)
+        statusRow()
         drags(out)
         icons(out)
         print(fails == 0 ? "ALL PASS" : "\(fails) FAILED")
+    }
+
+    /// The menu's status row keeps room for two lines, so text that grows while the menu is open never clips.
+    static func statusRow() {
+        let a = AppDelegate()
+        let v = a.statusRow("Off - your Mac sleeps as usual")
+        let h0 = v.frame.height
+        a.setStatus("Claude and GPT are working - your Mac stays awake, with no time limit")
+        guard let l = a.statusLabel else { check(false, "status row has a label"); return }
+        check(v.frame.height == h0, "status row keeps its height when the text changes")
+        check(l.frame.height >= ceil(l.fittingSize.height) && l.frame.minY >= 0 && l.frame.maxY <= v.bounds.height,
+              "two-line status fits its row (\(l.frame.height) of \(v.bounds.height))")
+        a.setStatus("Off - your Mac sleeps as usual")
+        check(l.frame.minY > 4, "one-line status is centred in the row")
     }
 
     static func logic() {

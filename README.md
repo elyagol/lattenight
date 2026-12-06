@@ -1,4 +1,4 @@
-# Claude Awake
+# Latte Night
 
 A small glass coffee cup in the macOS menu bar that keeps your Mac working with the lid closed, but only while an AI app you chose (Claude, ChatGPT or Codex) is actually working, and only for as long as you choose.
 Everything else sleeps normally, and sleep comes back on its own on low battery or a thermal warning.
@@ -9,7 +9,7 @@ Pull the cup down from the menu bar to pick how long. The further you pull, the 
 
 Right-click the cup for the menu:
 
-![The Claude Awake menu](docs/menu.png)
+![The Latte Night menu](docs/menu.png)
 
 ## Requirements
 
@@ -22,12 +22,12 @@ Right-click the cup for the menu:
 
 ### Option A: download the release
 
-1. Download `Claude-Awake-v3.0.0.zip` from the [latest release](https://github.com/elyagol/claude-awake/releases/latest) and unzip it.
-2. Move `Claude Awake.app` to `/Applications`.
+1. Download `Latte-Night-v3.0.0.zip` from the [latest release](https://github.com/elyagol/claude-awake/releases/latest) and unzip it.
+2. Move `Latte Night.app` to `/Applications`.
 3. The app is **unsigned** (ad-hoc signed, not notarized by Apple), so macOS will block it the first time. Pick one:
    - **Terminal, one line (simplest):**
      ```bash
-     xattr -dr com.apple.quarantine "/Applications/Claude Awake.app"
+     xattr -dr com.apple.quarantine "/Applications/Latte Night.app"
      ```
      Then open the app normally.
    - **macOS 13 and 14:** right-click the app, choose **Open**, then **Open** again.
@@ -44,7 +44,7 @@ No Gatekeeper warning, since you built it yourself.
 git clone https://github.com/elyagol/claude-awake.git
 cd claude-awake
 ./app/build.sh
-open "Claude Awake.app"
+open "Latte Night.app"
 ```
 
 Then right-click the menu-bar icon and choose **Install**. You can move the built app to `/Applications` afterwards; the install and uninstall scripts are copied inside the app.
@@ -75,10 +75,10 @@ Then right-click the menu-bar icon and choose **Install**. You can move the buil
 **Sounds.** A soft glass tick at each notch and a chime at ∞; a glass sound when you choose a time. A quiet pouring sound while you pull is off by default. To turn it on:
 
 ```bash
-defaults write com.elyagol.claude-awake pourSound -bool true
+defaults write com.elyagol.lattenight pourSound -bool true
 ```
 
-**Updating from v1 or v2:** the timer and the GPT switch need the newer watcher. If the menu shows **Update to turn on the timer and GPT**, click it once; a Terminal window asks for your password one time. A fresh install already has it. Your previous choice is kept.
+**Updating from v1 or v2:** the timer and the GPT switch need the newer watcher. If the menu shows **Update to turn on the timer and GPT**, click it once; a Terminal window asks for your password one time. A fresh install already has it. Your previous choice is kept. Latte Night was called Claude Awake before v3: its settings carry over on the first launch. Quit the old app (Close widget), turn off its **Open automatically when the Mac starts**, and delete it, so only one cup sits in the menu bar.
 
 ## How it works
 
@@ -101,7 +101,7 @@ When the watcher is stopped or uninstalled it always sets `disablesleep` back to
 
 ## Uninstall
 
-Choose **Remove tool** in the menu, or run `uninstall.command`: double-click it in this repo, or find it inside the app (right-click `Claude Awake.app` > Show Package Contents > Contents > Resources). It asks for your password once. It removes the LaunchDaemon and the watcher script, and restores normal sleep (`pmset -a disablesleep 0`). Then quit the app and delete `Claude Awake.app`.
+Choose **Remove tool** in the menu, or run `uninstall.command`: double-click it in this repo, or find it inside the app (right-click `Latte Night.app` > Show Package Contents > Contents > Resources). It asks for your password once. It removes the LaunchDaemon and the watcher script, and restores normal sleep (`pmset -a disablesleep 0`). Then quit the app and delete `Latte Night.app`.
 
 To remove the switch files too:
 
