@@ -22,7 +22,7 @@ Right-click the cup for the menu:
 
 ### Option A: download the release
 
-1. Download `Latte-Night-v3.0.0.zip` from the [latest release](https://github.com/elyagol/claude-awake/releases/latest) and unzip it.
+1. Download `Latte-Night-v3.0.0.zip` from the [latest release](https://github.com/elyagol/lattenight/releases/latest) and unzip it.
 2. Move `Latte Night.app` to `/Applications`.
 3. The app is **unsigned** (ad-hoc signed, not notarized by Apple), so macOS will block it the first time. Pick one:
    - **Terminal, one line (simplest):**
@@ -41,8 +41,8 @@ Right-click the cup for the menu:
 No Gatekeeper warning, since you built it yourself.
 
 ```bash
-git clone https://github.com/elyagol/claude-awake.git
-cd claude-awake
+git clone https://github.com/elyagol/lattenight.git
+cd lattenight
 ./app/build.sh
 open "Latte Night.app"
 ```
