@@ -28,10 +28,15 @@ enum CupIcon {
 
     private static var cache: [String: NSImage] = [:]
 
+    /// The saucer line in Whole timer when no time text sits beside the cup (the time's underline is
+    /// the cue otherwise). Above 2.0 the saucer reads as a rocker.
+    static let saucerHeavy: CGFloat = 2.0
+
     /// frac: coffee level 0...1. alpha: coffee opacity. steam: phase, or nil for none.
-    static func image(frac f0: CGFloat, alpha: CGFloat = 1, steam ph: CGFloat? = nil) -> NSImage {
+    /// saucerWidth: stroke of the saucer line alone; every other line stays 1.2.
+    static func image(frac f0: CGFloat, alpha: CGFloat = 1, steam ph: CGFloat? = nil, saucerWidth: CGFloat = 1.2) -> NSImage {
         let f = max(0, min(1, f0.isFinite ? f0 : 0))
-        let key = "\(Int((f * 60).rounded()))|\(alpha)|\(ph.map { String(Int(($0 * 24).rounded())) } ?? "-")"
+        let key = "\(Int((f * 60).rounded()))|\(alpha)|\(ph.map { String(Int(($0 * 24).rounded())) } ?? "-")|\(saucerWidth)"
         if let i = cache[key] { return i }
         let qf = CGFloat(Int((f * 60).rounded())) / 60
         let img = NSImage(size: NSSize(width: 18, height: 18), flipped: true) { _ in
@@ -51,8 +56,10 @@ enum CupIcon {
                 c.restoreGState()
             }
             c.setStrokeColor(black); c.setLineWidth(1.2); c.setLineCap(.round); c.setLineJoin(.round)
-            for d in [BOWL, HANDLE, SAUCER, FOOT] { c.addPath(SVGPath.path(d, cached: true)) }
+            for d in [BOWL, HANDLE, FOOT] { c.addPath(SVGPath.path(d, cached: true)) }
             c.strokePath()
+            c.setLineWidth(saucerWidth)
+            c.addPath(SVGPath.path(SAUCER, cached: true)); c.strokePath()
             if let ph {
                 c.setLineWidth(1)
                 for (p, a) in steam(ph) { c.addPath(p); c.setStrokeColor(CGColor(gray: 0, alpha: a)); c.strokePath() }

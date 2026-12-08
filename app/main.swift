@@ -13,13 +13,17 @@ import ServiceManagement
 
 let env = ProcessInfo.processInfo.environment
 let home = FileManager.default.homeDirectoryForCurrentUser.path
-var flagDir = env["AWAKE_FLAGDIR"] ?? (home + "/Library/Application Support/ClaudeLidAwake")
+/// Developer demos (AWAKE_DEMO) never touch the real flags or settings unless pointed at them on purpose.
+let demoRun = env["AWAKE_DEMO"] != nil
+var flagDir = env["AWAKE_FLAGDIR"] ?? (demoRun ? NSTemporaryDirectory() + "latte-night-demo-flags"
+                                               : home + "/Library/Application Support/ClaudeLidAwake")
 let daemonPlist = "/Library/LaunchDaemons/com.elyagol.claude-lid-awake.plist"
 /// Read only (to learn what the installed watcher supports). AWAKE_WATCHER points a developer run at another copy.
 var daemonScript = env["AWAKE_WATCHER"] ?? "/usr/local/libexec/claude-lid-awake.sh"
 let statePath = "/var/run/claude-lid-awake.state"
 /// Developer runs can keep their settings apart from the installed app's (AWAKE_DEFAULTS=<suite name>).
-var defaults: UserDefaults = env["AWAKE_DEFAULTS"].flatMap { UserDefaults(suiteName: $0) } ?? .standard
+var defaults: UserDefaults = env["AWAKE_DEFAULTS"].flatMap { UserDefaults(suiteName: $0) }
+    ?? (demoRun ? UserDefaults(suiteName: "latte-night-demo")! : .standard)
 
 func run(_ cmd: String, _ args: [String]) -> String {
     let p = Process()
@@ -560,6 +564,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, DragHo
         var tip: String, ax: String
         var steamOn = false
         let now = CACurrentMediaTime()
+        // the time beside the cup: live step while pulling, else time left
+        var txt = ""
+        if let p = preview, p.step >= 0 { txt = Tok.barShort(Tok.steps[p.step].minutes) }
+        else if installed && defaults.bool(forKey: "showRemaining") { txt = remainingShort() }
+        let cue = BarCue.decide(pulling: preview != nil, installed: installed, armed: armed, mode: effectiveMode, text: txt)
+        let saucer = cue.saucerWidth
         if let p = preview {
             image = CupIcon.image(frac: p.level, steam: p.steam && !reduceMotion ? CGFloat((now / 3.6).truncatingRemainder(dividingBy: 1)) : nil)
             tip = Brand.name; ax = Brand.name
@@ -574,10 +584,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, DragHo
             let end = armedEnd ?? .infinity
             if end.isInfinite {
                 steamOn = !reduceMotion && barVisible
-                image = CupIcon.image(frac: 1, steam: reduceMotion ? 0.3 : (steamOn ? CGFloat((now / 3.6).truncatingRemainder(dividingBy: 1)) : 0.3))
+                image = CupIcon.image(frac: 1, steam: reduceMotion ? 0.3 : (steamOn ? CGFloat((now / 3.6).truncatingRemainder(dividingBy: 1)) : 0.3),
+                                      saucerWidth: saucer)
             } else {
                 // the level burns down: the remaining time on the same ladder as the pull
-                image = CupIcon.image(frac: CupIcon.frac(minutes: CGFloat(remainingMinutes ?? 0)))
+                image = CupIcon.image(frac: CupIcon.frac(minutes: CGFloat(remainingMinutes ?? 0)), saucerWidth: saucer)
             }
             if effectiveMode == .whole {
                 tip = end.isInfinite ? "\(Brand.name) - awake with no time limit, whatever the AI does"
@@ -591,15 +602,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, DragHo
         }
         updateSteamTimer(steamOn || (preview?.steam ?? false))
         if b.image !== image || force { b.image = image }
-        // the time beside the cup: live step while pulling, else time left
-        var txt = ""
-        if let p = preview, p.step >= 0 { txt = Tok.barShort(Tok.steps[p.step].minutes) }
-        else if installed && defaults.bool(forKey: "showRemaining") { txt = remainingShort() }
         if txt.isEmpty {
             if b.attributedTitle.length > 0 { b.attributedTitle = NSAttributedString(string: "") }
         } else {
             // Whole timer: a thin line under the time (not while pulling, where the text is a preview)
-            let a = BarTitle.make(txt, underline: preview == nil && armed && effectiveMode == .whole)
+            let a = BarTitle.make(txt, underline: cue.underline)
             if !b.attributedTitle.isEqual(to: a) { b.attributedTitle = a }
         }
         if b.toolTip != tip { b.toolTip = tip }
@@ -727,13 +734,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, DragHo
         l.preferredMaxLayoutWidth = W - 36
         let padTop: CGFloat = 4, cardH = ModeCard.height, capTop: CGFloat = 8, capBottom: CGFloat = 2
         let one = ceil(l.fittingSize.height)
-        // On a 12-hour clock the longest line ("..., until 12:42 PM") is a few points too wide for one line.
-        // Reserve a second line only on a Mac whose clock makes any caption wrap, so it never clips.
-        var c = DateComponents(); c.hour = 12; c.minute = 42
-        let widest = Caption.text(installed: true, armed: true, end: Calendar.current.date(from: c)?.timeIntervalSince1970 ?? 0,
-                                  mode: .ai, watched: ["Claude"], busy: ["Claude"], hhmm: hhmm)
-        l.stringValue = widest
-        let lineArea = max(20, ceil(l.fittingSize.height) > one ? ceil(l.fittingSize.height) : one)
+        // Every caption is one line with a 24- or 12-hour English clock ("10:48 AM" is the widest, 292 of
+        // 316 pt). A few locales write the time with long day-period words and would still wrap; only on
+        // such a Mac the block reserves a second line, so the text never clips.
+        var lineArea = one
+        for h in [10, 12, 22] {
+            var c = DateComponents(); c.hour = h; c.minute = 48
+            l.stringValue = Caption.text(installed: true, armed: true, end: Calendar.current.date(from: c)?.timeIntervalSince1970 ?? 0,
+                                         mode: .ai, watched: ["Claude"], busy: ["Claude"], hhmm: hhmm)
+            lineArea = max(lineArea, ceil(l.fittingSize.height))
+        }
+        lineArea = max(20, lineArea)
         let H = padTop + cardH + capTop + lineArea + capBottom
         let v = NSView(frame: NSRect(x: 0, y: 0, width: W, height: H))
         let cards = ModeCards(width: W, mode: mode)
@@ -755,7 +766,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, DragHo
     func updateWholeRow(in m: NSMenu) {
         let want = installed && supportsTimer && !supportsWhole && mode == .whole
         if want && wholeUpdateItems.isEmpty {
-            let u = NSMenuItem(title: "Update to turn on Whole timer (asks for your password once)", action: #selector(install), keyEquivalent: "")
+            let u = NSMenuItem(title: "Update for Whole timer (asks password once)", action: #selector(install), keyEquivalent: "")
             u.target = self
             // right after the timer chips and their separator
             let at = (durationItem.flatMap { m.items.firstIndex(of: $0) } ?? (m.items.count - 2)) + 2

@@ -22,7 +22,7 @@ enum Caption {
         if !busy.isEmpty {
             let who = busy.joined(separator: " and ") + (busy.count > 1 ? " are" : " is")
             // the time only for one AI with a timed limit; every other line is fixed
-            if busy.count == 1 && end.isFinite { return "\(who) working - your Mac stays awake, until \(hhmm(end))" }
+            if busy.count == 1 && end.isFinite { return "\(who) working - Mac stays awake until \(hhmm(end))" }
             return "\(who) working - your Mac stays awake"
         }
         let who = watched.joined(separator: " and ") + (watched.count > 1 ? " are" : " is")
@@ -249,5 +249,15 @@ enum BarTitle {
         var a: [NSAttributedString.Key: Any] = [.font: NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .medium)]
         if underline { a[.underlineStyle] = NSUnderlineStyle.single.rawValue }
         return NSAttributedString(string: txt, attributes: a)
+    }
+}
+
+/// Whole timer has one cue in the menu bar: a line under the time, or, with no time shown, a heavier
+/// saucer line on the cup. Never both, and neither while pulling (the bar then shows a preview).
+enum BarCue {
+    static func decide(pulling: Bool, installed: Bool, armed: Bool, mode: Mode, text: String) -> (underline: Bool, saucerWidth: CGFloat) {
+        let whole = !pulling && installed && armed && mode == .whole
+        if !whole { return (false, 1.2) }
+        return text.isEmpty ? (false, CupIcon.saucerHeavy) : (true, 1.2)
     }
 }

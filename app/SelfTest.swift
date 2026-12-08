@@ -26,6 +26,17 @@ enum SelfTest {
         _ = NSApplication.shared
         let out = args.drop(while: { $0 != "--selftest" }).dropFirst().first ?? "/tmp/awake-selftest"
         try? FileManager.default.createDirectory(atPath: out, withIntermediateDirectories: true)
+        // The self-test never reads or writes the real app's settings or flags: a built copy shares the
+        // installed app's bundle id, so the whole run gets its own defaults suite and flag folder.
+        let realID = Bundle.main.bundleIdentifier ?? Brand.bundleID
+        let before = UserDefaults.standard.persistentDomain(forName: realID) as NSDictionary?
+        let suite = "awake-selftest-run-\(getpid())"
+        let runDefaults = UserDefaults(suiteName: suite)!
+        runDefaults.removePersistentDomain(forName: suite)
+        defaults = runDefaults
+        flagDir = out + "/flags-run"
+        try? FileManager.default.createDirectory(atPath: flagDir, withIntermediateDirectories: true)
+        defer { runDefaults.removePersistentDomain(forName: suite) }
         logic()
         switches(out)
         modes(out)
@@ -34,6 +45,9 @@ enum SelfTest {
         statusRow()
         drags(out)
         icons(out)
+        check(defaults === runDefaults && flagDir == out + "/flags-run", "self-test stayed on its own defaults suite and flag folder")
+        let after = UserDefaults.standard.persistentDomain(forName: realID) as NSDictionary?
+        check(before == after, "the real app's settings (\(realID)) are byte-for-byte as before the run")
         print(fails == 0 ? "ALL PASS" : "\(fails) FAILED")
     }
 
@@ -185,9 +199,9 @@ enum SelfTest {
             Caption.text(installed: inst, armed: armed, end: e ?? end, mode: m, watched: w, busy: b, hhmm: t)
         }
         let table: [(String, String)] = [
-            (cap(true, true, nil, .ai, ["Claude"], ["Claude"]), "Claude is working - your Mac stays awake, until 20:42"),
+            (cap(true, true, nil, .ai, ["Claude"], ["Claude"]), "Claude is working - Mac stays awake until 20:42"),
             (cap(true, true, nil, .ai, ["Claude", "GPT"], ["Claude", "GPT"]), "Claude and GPT are working - your Mac stays awake"),
-            (cap(true, true, nil, .ai, ["Claude", "GPT"], ["GPT"]), "GPT is working - your Mac stays awake, until 20:42"),
+            (cap(true, true, nil, .ai, ["Claude", "GPT"], ["GPT"]), "GPT is working - Mac stays awake until 20:42"),
             (cap(true, true, .infinity, .ai, ["Claude"], ["Claude"]), "Claude is working - your Mac stays awake"),
             (cap(true, true, nil, .ai, ["Claude"], []), "Claude is waiting - your Mac sleeps as usual"),
             (cap(true, true, nil, .ai, ["Claude", "GPT"], []), "Claude and GPT are waiting - your Mac sleeps as usual"),
@@ -203,21 +217,25 @@ enum SelfTest {
         let probe = NSTextField(wrappingLabelWithString: "Ag"); probe.font = AppDelegate.captionFont
         probe.preferredMaxLayoutWidth = AppDelegate.rowW - 36
         let oneLine = ceil(probe.fittingSize.height)
-        let pm: (Double) -> String = { _ in "12:42 PM" }
-        let long = [Caption.text(installed: true, armed: true, end: end, mode: .ai, watched: ["Claude"], busy: ["Claude"], hhmm: pm),
-                    Caption.text(installed: true, armed: true, end: end, mode: .whole, watched: [], busy: [], hhmm: pm)] + table.map { $0.0 }
-        let wrapped = long.filter { probe.stringValue = $0; return ceil(probe.fittingSize.height) > oneLine }
-        let need24 = long.dropFirst(2).filter { probe.stringValue = $0; return ceil(probe.fittingSize.height) > oneLine }
-        check(need24.isEmpty, "every caption is one line under the cards on a 24-hour clock")
-        probe.stringValue = long[0]
-        let w12 = probe.attributedStringValue.size().width
-        print("NOTE 12-hour clock: '\(long[0])' is \(Int(ceil(w12))) pt for \(Int(AppDelegate.rowW - 36)) pt" + (wrapped.isEmpty ? "" : "; the caption block grows to two lines on such a Mac"))
+        func oneLineAll(_ caps: [String]) -> [String] { caps.filter { probe.stringValue = $0; return ceil(probe.fittingSize.height) > oneLine } }
+        check(oneLineAll(table.map { $0.0 }).isEmpty, "every caption is one line under the cards on a 24-hour clock")
+        // 12-hour clock: the timed lines with the widest English times
+        var long12: [String] = []
+        for t in ["10:48 AM", "12:42 PM", "10:48 pm", "08:48 PM"] {
+            for (w, b, m) in [(["Claude"], ["Claude"], Mode.ai), (["Claude", "GPT"], ["GPT"], .ai), ([], [], .whole)] {
+                long12.append(Caption.text(installed: true, armed: true, end: end, mode: m, watched: w, busy: b, hhmm: { _ in t }))
+            }
+        }
+        let wrapped12 = oneLineAll(long12)
+        check(wrapped12.isEmpty, "every caption is one line under the cards on a 12-hour clock" + (wrapped12.isEmpty ? "" : " (wraps: \(wrapped12))"))
+        probe.stringValue = long12[0]
+        print("NOTE 12-hour clock: '\(long12[0])' is \(Int(ceil(probe.attributedStringValue.size().width))) pt for \(Int(AppDelegate.rowW - 36)) pt")
         let all = table.map { $0.0 }.joined() + "While AI worksSleeps when it stopsWhole timerAwake until it endsTimerStay awake"
         check(!all.contains("\u{2014}") && !all.contains("\u{2013}"), "no em or en dash in the new words")
         check(table.allSatisfy { $0.0.count <= 55 }, "every caption within 55 characters")
     }
 
-    /// The cards fit their text, the caption keeps two lines, and frames of every look for the eye.
+    /// The cards fit their text, the caption is one 30 pt line, and frames of every look for the eye.
     static func modeLayout(_ out: String) {
         let cards = ModeCards(width: AppDelegate.rowW, mode: .ai)
         for c in [cards.ai, cards.whole] {
@@ -246,9 +264,8 @@ enum SelfTest {
         let v = a.modeRow("Claude and GPT are waiting - your Mac sleeps as usual")
         if let l = a.statusLabel {
             check(l.frame.minY >= 0 && l.frame.height >= ceil(l.fittingSize.height), "longest caption fits under the cards")
-            let twelve = DateFormatter.dateFormat(fromTemplate: "j", options: 0, locale: .current)?.contains("a") == true
-            if twelve { check((v.bounds.height - 4 - ModeCard.height) > 30, "12-hour clock: caption block makes room for a second line") }
-            else { check(abs((v.bounds.height - 4 - ModeCard.height) - 30) < 0.5, "caption block is 30 pt, as drawn") }
+            // 30 pt, as drawn, on 24- and 12-hour English clocks; only a locale whose time wraps gets a second line
+            check(abs((v.bounds.height - 4 - ModeCard.height) - 30) < 0.5, "caption block is 30 pt, as drawn (locale \(Locale.current.identifier))")
             check(l.frame.maxY <= v.bounds.height - 4 - ModeCard.height - 8 + 0.5, "caption hangs 8 pt under the cards")
         }
 
@@ -473,6 +490,11 @@ enum SelfTest {
         list.append(("90m left", CupIcon.image(frac: CupIcon.frac(minutes: 90))))
         list.append(("∞", CupIcon.image(frac: 1)))
         for k in [0, 4, 8] { list.append(("steam\(k)", CupIcon.image(frac: 1, steam: CGFloat(k) / 12))) }
+        // Whole timer with the time hidden: heavier saucer, full / half level, with and without steam
+        list.append(("whole 2h", CupIcon.image(frac: CupIcon.frac(minutes: 120), saucerWidth: CupIcon.saucerHeavy)))
+        list.append(("whole 30m", CupIcon.image(frac: CupIcon.frac(minutes: 30), saucerWidth: CupIcon.saucerHeavy)))
+        list.append(("whole ∞", CupIcon.image(frac: 1, steam: 0.3, saucerWidth: CupIcon.saucerHeavy)))
+        saucer()
         let cell: CGFloat = 80, W = cell * CGFloat(list.count), H: CGFloat = 4 * cell
         let img = NSImage(size: NSSize(width: W, height: H), flipped: false) { _ in
             for (row, (bg, fg, sz)) in [(NSColor(srgbRed: 0xEC / 255.0, green: 0xE4 / 255.0, blue: 0xDA / 255.0, alpha: 1), NSColor(white: 0.08, alpha: 1), CGFloat(18)),
@@ -493,6 +515,39 @@ enum SelfTest {
             try? rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: out + "/icons.png"))
         }
         print("icons: " + list.map { $0.0 }.joined(separator: " "))
+    }
+
+    /// The Whole timer cue in the menu bar: underline with time text, heavier saucer without, never both.
+    static func saucer() {
+        func cue(_ pulling: Bool, _ inst: Bool, _ armed: Bool, _ m: Mode, _ t: String) -> (Bool, CGFloat) {
+            let c = BarCue.decide(pulling: pulling, installed: inst, armed: armed, mode: m, text: t); return (c.underline, c.saucerWidth)
+        }
+        check(cue(false, true, true, .whole, "1:30") == (true, 1.2), "Whole timer, time shown: underline, normal saucer")
+        check(cue(false, true, true, .whole, "") == (false, 2.0), "Whole timer, time hidden: saucer 2.0, no underline")
+        check(cue(false, true, true, .ai, "") == (false, 1.2) && cue(false, true, true, .ai, "1:30") == (false, 1.2), "While AI works: no cue")
+        check(cue(true, true, true, .whole, "") == (false, 1.2) && cue(true, true, true, .whole, "2h") == (false, 1.2), "pulling: no cue")
+        check(cue(false, true, false, .whole, "") == (false, 1.2) && cue(false, false, true, .whole, "") == (false, 1.2), "off or not installed: no cue")
+        let all: [(Bool, CGFloat)] = [true, false].flatMap { p in [true, false].flatMap { i in [true, false].flatMap { a in
+            [Mode.ai, .whole].flatMap { m in ["", "2h"].map { t in cue(p, i, a, m, t) } } } } }
+        check(!all.contains { $0.0 && $0.1 > 1.2 }, "underline and heavy saucer never together (all 32 states)")
+        // pixels: the heavy saucer is its own image, thicker at the saucer only, and stays inside 18 x 18
+        let thin = CupIcon.image(frac: 0.5), heavy = CupIcon.image(frac: 0.5, saucerWidth: CupIcon.saucerHeavy)
+        check(thin !== heavy && heavy === CupIcon.image(frac: 0.5, saucerWidth: 2.0), "saucer width is in the image cache key")
+        func alpha(_ im: NSImage) -> [[CGFloat]] {
+            let px = 54
+            let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: px, pixelsHigh: px, bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true,
+                                       isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)!
+            rep.size = NSSize(width: 18, height: 18)
+            NSGraphicsContext.saveGraphicsState(); NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
+            im.draw(in: NSRect(x: 0, y: 0, width: 18, height: 18)); NSGraphicsContext.restoreGraphicsState()
+            return (0..<px).map { y in (0..<px).map { x in rep.colorAt(x: x, y: y)?.alphaComponent ?? 0 } }
+        }
+        let a = alpha(thin), b = alpha(heavy)
+        // rows from the top of the image, 3 px per pt: the saucer lives below y = 15 pt, the cup above 14
+        func ink(_ m: [[CGFloat]], _ rows: Range<Int>) -> CGFloat { rows.reduce(0) { $0 + m[$1].reduce(0, +) } }
+        check(ink(b, 45..<54) > ink(a, 45..<54) * 1.4, "heavy saucer carries more ink at the saucer (\(Int(ink(a, 45..<54))) -> \(Int(ink(b, 45..<54))))")
+        check(abs(ink(b, 0..<42) - ink(a, 0..<42)) < 0.5, "bowl, handle and foot unchanged")
+        check(b[53].allSatisfy { $0 < 0.5 }, "heavy saucer stays inside the 18 pt image (bottom row clear)")
     }
 }
 

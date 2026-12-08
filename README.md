@@ -47,7 +47,7 @@ cd lattenight
 open "Latte Night.app"
 ```
 
-Developer checks, no root needed and nothing on your Mac changes: `"Latte Night.app/Contents/MacOS/LatteNight" --selftest /tmp/latte-selftest` (app logic) and `./app/test-watch.sh` (the watcher, against simulated flag files and a stub `pmset`).
+Developer checks, no root needed and nothing on your Mac changes: `"Latte Night.app/Contents/MacOS/LatteNight" --selftest /tmp/latte-selftest` (app logic) and `./app/test-watch.sh` (the watcher, against simulated flag files and a stub `pmset`). The self-test keeps its own settings and flag folder, so it never touches an installed copy's settings.
 
 Then right-click the menu-bar icon and choose **Install**. You can move the built app to `/Applications` afterwards; the install and uninstall scripts are copied inside the app.
 
@@ -71,7 +71,7 @@ Then right-click the menu-bar icon and choose **Install**. You can move the buil
 | Remove tool | Runs the uninstaller |
 | Close widget | Quits the menu-bar app |
 
-**The menu-bar cup:** empty = off, your Mac sleeps normally. Filled = on; the level burns down as the time runs out, with the time left beside it. Full and steaming = ∞, no time limit. A thin line under the time = Whole timer. Warning triangle = not installed yet.
+**The menu-bar cup:** empty = off, your Mac sleeps normally. Filled = on; the level burns down as the time runs out, with the time left beside it. Full and steaming = ∞, no time limit. Whole timer: a thin line under the time, or, with the time hidden, a heavier saucer line under the cup. Warning triangle = not installed yet.
 
 **The time limit** is a window on the clock, starting when you let go. With *While AI works*, the Mac is held awake inside it only while the chosen AI is working. With *Whole timer*, it is held awake for the whole window. When the window ends, everything turns off. Whole timer with ∞ stays awake until you choose Off (the safety rules below still apply).
 
