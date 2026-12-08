@@ -1,11 +1,13 @@
-// Latte Night v3 - menu-bar coffee cup for the claude-lid-awake watcher.
+// Latte Night v3.1 - menu-bar coffee cup for the claude-lid-awake watcher.
 // Pull a glass coffee cup down from the menu bar to choose a time. While that time runs, the Mac may stay
-// awake with the lid closed, but only while an AI you chose (Claude, GPT) is actually working.
+// awake with the lid closed: only while an AI you chose (Claude, GPT) is actually working (the default),
+// or for the whole timer, whatever the AI does (the mode cards at the top of the menu).
 //
 // State: the armed window (its end, or "inf") lives in user defaults; which AIs to listen to is two
 // separate preferences. The root watcher reads one flag file per AI, each carrying the window's end
 // (epoch seconds, or "inf"), so a timer still ends on time if this app is closed or crashes.
 // The AI switches only choose which flags exist. They never change the time and never arm or disarm.
+// Whole timer adds one more flag, "whole", with the same end; the watcher then ignores the AI.
 import AppKit
 import ServiceManagement
 
@@ -14,7 +16,7 @@ let home = FileManager.default.homeDirectoryForCurrentUser.path
 var flagDir = env["AWAKE_FLAGDIR"] ?? (home + "/Library/Application Support/ClaudeLidAwake")
 let daemonPlist = "/Library/LaunchDaemons/com.elyagol.claude-lid-awake.plist"
 /// Read only (to learn what the installed watcher supports). AWAKE_WATCHER points a developer run at another copy.
-let daemonScript = env["AWAKE_WATCHER"] ?? "/usr/local/libexec/claude-lid-awake.sh"
+var daemonScript = env["AWAKE_WATCHER"] ?? "/usr/local/libexec/claude-lid-awake.sh"
 let statePath = "/var/run/claude-lid-awake.state"
 /// Developer runs can keep their settings apart from the installed app's (AWAKE_DEFAULTS=<suite name>).
 var defaults: UserDefaults = env["AWAKE_DEFAULTS"].flatMap { UserDefaults(suiteName: $0) } ?? .standard
@@ -41,6 +43,8 @@ struct Target {
 }
 let claude = Target(key: "claude", title: "Claude", short: "Claude", processes: "Claude", defaultOn: true)
 let gpt = Target(key: "gpt", title: "GPT (ChatGPT, Codex)", short: "GPT", processes: "ChatGPT|Codex", defaultOn: false)
+/// Not an AI: the Whole timer flag. Same file format (the window's end), read by a v3.1+ watcher.
+let wholeFlag = Target(key: "whole", title: "Whole timer", short: "", processes: "", defaultOn: false)
 
 // MARK: menu controls
 
@@ -276,6 +280,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, DragHo
     var supportsGPT: Bool { scriptText.contains("(gpt") }
     /// v3 watcher honours the expiry inside each flag file.
     var supportsTimer: Bool { scriptText.contains("expiry") }
+    /// v3.1 watcher keeps the Mac awake for the whole timer when the "whole" flag is live.
+    var supportsWhole: Bool { scriptText.contains("expiry, whole") }
     var holding: Bool { (try? String(contentsOfFile: statePath, encoding: .utf8))?.trimmingCharacters(in: .whitespacesAndNewlines) == "1" }
     var reduceMotion: Bool { NSWorkspace.shared.accessibilityDisplayShouldReduceMotion }
 
@@ -294,6 +300,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, DragHo
         if w.count == 2 { return "Claude or GPT" }
         return w.first?.short ?? "Claude"
     }
+
+    // MARK: the mode (While AI works / Whole timer). Never touches the time.
+
+    var mode: Mode { Mode(rawValue: defaults.string(forKey: "mode") ?? "") ?? .ai }
+    func setMode(_ m: Mode) { defaults.set(m.rawValue, forKey: "mode"); syncFlags() }
+    /// What the installed watcher will actually do. An older watcher cannot do Whole timer, so it stays
+    /// on While AI works until it is updated.
+    var effectiveMode: Mode { mode == .whole && (supportsWhole || !installed) ? .whole : .ai }
 
     // MARK: the armed window
 
@@ -320,7 +334,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, DragHo
     }
     func allOff() {
         defaults.set(0, forKey: "armedEnd")
-        for t in [claude, gpt] { removeFlag(t) }
+        for t in [claude, gpt, wholeFlag] { removeFlag(t) }
         if installed && !supportsGPT { try? FileManager.default.removeItem(atPath: flagDir + "/claude") }
         knownOn = false
     }
@@ -344,12 +358,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, DragHo
         FileManager.default.createFile(atPath: flagPath(t), contents: (s + "\n").data(using: .utf8))
     }
     func removeFlag(_ t: Target) { try? FileManager.default.removeItem(atPath: flagPath(t)) }
-    /// Make the flag files match the armed window and the AI switches. Writes only on a difference.
+    /// Make the flag files match the armed window, the AI switches and the mode. Writes only on a difference.
     func syncFlags() {
         let end = armed ? armedEnd : nil
-        for t in [claude, gpt] {
-            let serve = targets.contains { $0.key == t.key }
-            if let end, serve, watching(t) {
+        for t in [claude, gpt, wholeFlag] {
+            let serve = t.key == wholeFlag.key ? effectiveMode == .whole : targets.contains { $0.key == t.key } && watching(t)
+            if let end, serve {
                 let cur = flagExpiry(t)
                 let same = cur.map { $0.isInfinite ? end.isInfinite : (end.isFinite && abs($0 - end) < 1) } ?? false
                 if !same { writeFlag(t, end: end) }
@@ -363,7 +377,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, DragHo
     func migratePrefs() {
         guard defaults === UserDefaults.standard, Brand.bundleID != Brand.legacyBundleID,
               !defaults.bool(forKey: "prefsMigrated"), let old = UserDefaults(suiteName: Brand.legacyBundleID) else { return }
-        for k in ["armedEnd", "timerTotalSec", "lastDuration", "watch.claude", "watch.gpt", "showRemaining", "pourSound"]
+        for k in ["armedEnd", "timerTotalSec", "lastDuration", "watch.claude", "watch.gpt", "showRemaining", "pourSound", "mode"]
             where defaults.object(forKey: k) == nil {
             if let v = old.object(forKey: k) { defaults.set(v, forKey: k) }
         }
@@ -390,6 +404,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, DragHo
     func applicationDidFinishLaunching(_ n: Notification) {
         menu.delegate = self
         drag.host = self
+        // developer runs: AWAKE_APPEARANCE=dark|light draws the app (and its menu) in that look
+        if let ap = env["AWAKE_APPEARANCE"] { NSApp.appearance = NSAppearance(named: ap == "dark" ? .darkAqua : .aqua) }
         defaults.register(defaults: ["showRemaining": true])
         if let b = item.button {
             b.imagePosition = .imageLeft
@@ -459,7 +475,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, DragHo
         dbg("menu opened")
         item.button?.performClick(nil)
     }
-    func menuDidClose(_ m: NSMenu) { item.menu = nil; statusItemRow = nil; statusLabel = nil }
+    func menuDidClose(_ m: NSMenu) {
+        item.menu = nil; statusItemRow = nil; statusLabel = nil; statusTopY = nil; modeCards = nil; switchRows = []; wholeUpdateItems = []; durationItem = nil
+        if let k = menuKeyMonitor { NSEvent.removeMonitor(k); menuKeyMonitor = nil }
+    }
+    func menuWillOpen(_ m: NSMenu) {
+        // left and right arrows switch the mode while the menu is open (the menu keeps up and down)
+        guard menuKeyMonitor == nil else { return }
+        menuKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] e in
+            if let cards = self?.modeCards, e.modifierFlags.intersection([.command, .control, .option]).isEmpty, cards.handleArrow(e) { return nil }
+            return e
+        }
+    }
 
     func showHint() {
         guard !drag.active, item.button?.window != nil, installed else { return }
@@ -552,9 +579,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, DragHo
                 // the level burns down: the remaining time on the same ladder as the pull
                 image = CupIcon.image(frac: CupIcon.frac(minutes: CGFloat(remainingMinutes ?? 0)))
             }
-            tip = end.isInfinite ? "\(Brand.name) - on with no time limit, awake only while \(aiName) works"
-                                 : "\(Brand.name) - on until \(hhmm(end)), awake only while \(aiName) works"
+            if effectiveMode == .whole {
+                tip = end.isInfinite ? "\(Brand.name) - awake with no time limit, whatever the AI does"
+                                     : "\(Brand.name) - awake until \(hhmm(end)), whatever the AI does"
+            } else {
+                tip = end.isInfinite ? "\(Brand.name) - on with no time limit, awake only while \(aiName) works"
+                                     : "\(Brand.name) - on until \(hhmm(end)), awake only while \(aiName) works"
+            }
             ax = end.isInfinite ? "\(Brand.name), on with no time limit" : "\(Brand.name), on until \(hhmm(end))"
+            if effectiveMode == .whole { ax += ", Whole timer" }
         }
         updateSteamTimer(steamOn || (preview?.steam ?? false))
         if b.image !== image || force { b.image = image }
@@ -565,8 +598,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, DragHo
         if txt.isEmpty {
             if b.attributedTitle.length > 0 { b.attributedTitle = NSAttributedString(string: "") }
         } else {
-            let a = NSAttributedString(string: txt, attributes: [.font: NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .medium)])
-            if b.attributedTitle.string != a.string { b.attributedTitle = a }
+            // Whole timer: a thin line under the time (not while pulling, where the text is a preview)
+            let a = BarTitle.make(txt, underline: preview == nil && armed && effectiveMode == .whole)
+            if !b.attributedTitle.isEqual(to: a) { b.attributedTitle = a }
         }
         if b.toolTip != tip { b.toolTip = tip }
         b.setAccessibilityLabel(ax)
@@ -576,22 +610,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, DragHo
     // MARK: menu
 
     func statusLine(_ assertions: String) -> String {
-        if !installed { return "Not installed yet" }
-        if !armed { return "Off - your Mac sleeps as usual" }
-        let until = untilText
-        if watched.isEmpty { return "On \(until) - but no AI is selected below" }
-        let busy = watched.filter { working($0, assertions) }.map { $0.short }
-        if !busy.isEmpty {
-            let end = armedEnd ?? .infinity
-            return busy.joined(separator: " and ") + (busy.count > 1 ? " are" : " is") + " working - your Mac stays awake, " + (end.isInfinite ? "with no time limit" : "until " + hhmm(end))
-        }
-        return "On \(until) - awake only while \(aiName) works"
+        Caption.text(installed: installed, armed: armed, end: armedEnd, mode: effectiveMode,
+                     watched: watched.map { $0.short }, busy: watched.filter { working($0, assertions) }.map { $0.short },
+                     hhmm: hhmm)
     }
 
     func menuNeedsUpdate(_ m: NSMenu) {
         m.removeAllItems()
         let a = run("/usr/bin/pmset", ["-g", "assertions"])
-        let s = NSMenuItem(); s.view = statusRow(statusLine(a))
+        let s = NSMenuItem()
+        // the mode cards come first, with the status line under them as their caption
+        s.view = installed ? modeRow(statusLine(a)) : statusRow(statusLine(a))
         statusItemRow = s
         m.addItem(s)
         m.addItem(.separator())
@@ -602,14 +631,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, DragHo
             let r2 = NSMenuItem()
             r2.view = switchRow(gpt, enabled: supportsGPT, note: supportsGPT ? "While ChatGPT or Codex work" : "Needs a small update - see below")
             m.addItem(r2)
+            switchRows = [r1.view, r2.view].compactMap { $0 }
+            dimSwitches()
             m.addItem(.separator())
             let d = NSMenuItem(); d.view = durationRow()
-            m.addItem(d)
+            m.addItem(d); durationItem = d
             m.addItem(.separator())
             if !supportsTimer {
                 let u = NSMenuItem(title: "Update to turn on the timer and GPT (asks for your password once)", action: #selector(install), keyEquivalent: "")
                 u.target = self; m.addItem(u)
                 m.addItem(.separator())
+            } else {
+                updateWholeRow(in: m)
             }
         } else {
             let i = NSMenuItem(title: "Install (once, asks for your password)", action: #selector(install), keyEquivalent: "")
@@ -637,7 +670,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, DragHo
                          options: .regularExpression) != nil
     }
 
-    static let rowW: CGFloat = 340
+    static let rowW: CGFloat = 352   // the menu width the v3.1 design is drawn at
 
     /// Captions and sub-captions use the normal label colour: secondaryLabelColor measured about 3.9:1 at
     /// 11 pt on the light menu, and a disabled menu item about 1.9:1.
@@ -653,18 +686,97 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, DragHo
         l.stringValue = "Ag\nAg"
         let two = ceil(l.fittingSize.height)
         let v = NSView(frame: NSRect(x: 0, y: 0, width: W, height: two + 8))
-        v.addSubview(l); statusLabel = l
+        v.addSubview(l); statusLabel = l; statusTopY = nil
         setStatus(text)
         v.setAccessibilityElement(false)
         return v
     }
 
-    /// Sets the status text and centres it vertically in its two-line row.
+    /// Sets the status text: centred vertically in its own two-line row, or hung from the top of the
+    /// caption area under the mode cards.
     func setStatus(_ text: String) {
         guard let l = statusLabel, let v = l.superview else { return }
         l.stringValue = text
+        if let top = statusTopY {
+            let h = min(top, ceil(l.fittingSize.height))
+            l.frame = NSRect(x: 18, y: top - h, width: v.bounds.width - 36, height: h)
+            return
+        }
         let h = min(v.bounds.height - 8, ceil(l.fittingSize.height))
         l.frame = NSRect(x: 18, y: (v.bounds.height - h) / 2, width: v.bounds.width - 36, height: h)
+    }
+
+    // MARK: mode cards
+
+    var statusTopY: CGFloat?
+    var modeCards: ModeCards?
+    var switchRows: [NSView] = []
+    var wholeUpdateItems: [NSMenuItem] = []
+    var durationItem: NSMenuItem?
+    var menuKeyMonitor: Any?
+    static let captionFont = NSFont.systemFont(ofSize: 12)
+
+    /// The two cards, then the status line under them as their caption: 12 pt at 72%, 8 pt under the
+    /// cards, a 30 pt block. Every final caption is one line at this width (the self-test checks it).
+    func modeRow(_ text: String) -> NSView {
+        let W = AppDelegate.rowW
+        let l = NSTextField(wrappingLabelWithString: "Ag")
+        l.font = AppDelegate.captionFont
+        l.textColor = AppDelegate.captionColor
+        l.alphaValue = 0.72          // on the view, so the colour stays dynamic (light / dark)
+        l.preferredMaxLayoutWidth = W - 36
+        let padTop: CGFloat = 4, cardH = ModeCard.height, capTop: CGFloat = 8, capBottom: CGFloat = 2
+        let one = ceil(l.fittingSize.height)
+        // On a 12-hour clock the longest line ("..., until 12:42 PM") is a few points too wide for one line.
+        // Reserve a second line only on a Mac whose clock makes any caption wrap, so it never clips.
+        var c = DateComponents(); c.hour = 12; c.minute = 42
+        let widest = Caption.text(installed: true, armed: true, end: Calendar.current.date(from: c)?.timeIntervalSince1970 ?? 0,
+                                  mode: .ai, watched: ["Claude"], busy: ["Claude"], hhmm: hhmm)
+        l.stringValue = widest
+        let lineArea = max(20, ceil(l.fittingSize.height) > one ? ceil(l.fittingSize.height) : one)
+        let H = padTop + cardH + capTop + lineArea + capBottom
+        let v = NSView(frame: NSRect(x: 0, y: 0, width: W, height: H))
+        let cards = ModeCards(width: W, mode: mode)
+        cards.frame.origin = NSPoint(x: 0, y: H - padTop - cardH - 3)
+        cards.onPick = { [weak self] m in self?.modeChanged(m) }
+        v.addSubview(cards); modeCards = cards
+        v.addSubview(l); statusLabel = l
+        statusTopY = H - padTop - cardH - capTop
+        setStatus(text)
+        return v
+    }
+
+    /// Whole timer ignores the AI: the AI switches dim to 45% there, still clickable, their state kept.
+    func dimSwitches() {
+        for r in switchRows { r.alphaValue = mode == .whole ? 0.45 : 1 }
+    }
+
+    /// An older watcher cannot do Whole timer: offer the update while Whole timer is chosen.
+    func updateWholeRow(in m: NSMenu) {
+        let want = installed && supportsTimer && !supportsWhole && mode == .whole
+        if want && wholeUpdateItems.isEmpty {
+            let u = NSMenuItem(title: "Update to turn on Whole timer (asks for your password once)", action: #selector(install), keyEquivalent: "")
+            u.target = self
+            // right after the timer chips and their separator
+            let at = (durationItem.flatMap { m.items.firstIndex(of: $0) } ?? (m.items.count - 2)) + 2
+            let sep = NSMenuItem.separator()
+            m.insertItem(u, at: min(at, m.items.count)); m.insertItem(sep, at: min(at + 1, m.items.count))
+            wholeUpdateItems = [u, sep]
+        } else if !want && !wholeUpdateItems.isEmpty {
+            for it in wholeUpdateItems where it.menu === m { m.removeItem(it) }
+            wholeUpdateItems = []
+        }
+    }
+
+    /// A card was picked. Never changes the time, never arms or disarms.
+    func modeChanged(_ m: Mode) {
+        let before = armedEnd
+        setMode(m)
+        dbg("mode -> \(m.rawValue); armedEnd before \(String(describing: before)) after \(String(describing: armedEnd)); whole flag \(String(describing: flagExpiry(wholeFlag)))")
+        dimSwitches()
+        if let menu = statusItemRow?.menu { updateWholeRow(in: menu) }
+        setStatus(statusLine(run("/usr/bin/pmset", ["-g", "assertions"])))
+        refreshIcon(force: true)
     }
 
     func switchRow(_ t: Target, enabled: Bool, note: String) -> NSView {
@@ -719,7 +831,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, DragHo
         let capH: CGFloat = 20, rowH: CGFloat = 24
         let h = 4 + capH + CGFloat(rows.count) * rowH + CGFloat(rows.count - 1) * gap + 6
         let v = NSView(frame: NSRect(x: 0, y: 0, width: width, height: h))
-        let cap = NSTextField(labelWithString: "Stay awake for... (only while the AI works)")
+        let cap = NSTextField(labelWithString: "Timer")
         cap.font = .systemFont(ofSize: 11); cap.textColor = AppDelegate.captionColor
         cap.frame = NSRect(x: padX + 2, y: h - 4 - capH + 2, width: width - 2 * padX - 2, height: 16)
         v.addSubview(cap)
@@ -778,13 +890,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, DragHo
 
     /// "<distance>,<angleDeg>,<holdMs>,<commit 0|1>": scripted pointer through the real overlay.
     /// "shake,<distance>,<holdMs>": pull, then swing the cup left and right, then let go without committing.
-    /// "events-click" / "events-menu" / "events-drag,<dist>,<angleDeg>,<steps>": real NSEvents through the status item.
+    /// "events-click" / "events-menu" / "events-menu-arrow" / "events-drag,<dist>,<angleDeg>,<steps>": real NSEvents through the status item.
     /// "switch": toggle the Claude switch off and on through its handler and log the window before and after.
     func runDemo(_ spec: String) {
         let c = iconCenterG()
         FileHandle.standardError.write("icon centre G \(c)\n".data(using: .utf8)!)
         if spec.hasPrefix("events") { eventsDemo(spec); return }
         if spec.hasPrefix("menu-png") { menuPNG(spec); return }
+        if spec.hasPrefix("bar-png") {   // "bar-png,<path>": the status button (cup + time) drawn offscreen, then quit
+            refreshIcon(force: true)
+            if let b = item.button, let rep = b.bitmapImageRepForCachingDisplay(in: b.bounds) {
+                b.cacheDisplay(in: b.bounds, to: rep)
+                let path = spec.split(separator: ",").dropFirst().first.map(String.init) ?? "/tmp/bar.png"
+                try? rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: path))
+                let u = b.attributedTitle.length > 0 ? b.attributedTitle.attribute(.underlineStyle, at: 0, effectiveRange: nil) : nil
+                dbg("bar title '\(b.attributedTitle.string)' underline=\(String(describing: u)) mode=\(effectiveMode.rawValue)")
+            }
+            NSApp.terminate(nil); return
+        }
         if spec == "switch" {
             dbg("armed=\(armed) end=\(String(describing: armedEnd)) watch claude=\(watching(claude)) gpt=\(watching(gpt))")
             switchChanged(claude, false)
@@ -867,6 +990,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, DragHo
         NSApp.terminate(nil)
     }
 
+    func menuWindowNumber() -> Int { modeCards?.window?.windowNumber ?? 0 }
     func eventsDemo(_ spec: String) {
         guard let b = item.button, let w = b.window else { return }
         let parts = spec.split(separator: ",").map(String.init)
@@ -882,8 +1006,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, DragHo
             demoPointer = true
             w.sendEvent(ev(.leftMouseDown, local)); w.sendEvent(ev(.leftMouseUp, local))
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { self.dbg("after click: hint active=\(self.drag.active) armed=\(self.armed) menuOpen=\(self.statusItemRow != nil)") }
+        case "events-menu-arrow":
+            // a right arrow, then a left arrow, posted into the open menu's event queue; logs the mode after each
+            // timers in the common modes: the menu's tracking loop does not run the main dispatch queue
+            func later(_ t: Double, _ f: @escaping () -> Void) { RunLoop.main.add(Timer(timeInterval: t, repeats: false) { _ in f() }, forMode: .common) }
+            for (i, code) in [UInt16(124), 123].enumerated() {
+                later(1.0 + Double(i)) {
+                    let k = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+                                             windowNumber: self.menuWindowNumber(), context: nil, characters: code == 124 ? "\u{F703}" : "\u{F702}",
+                                             charactersIgnoringModifiers: code == 124 ? "\u{F703}" : "\u{F702}", isARepeat: false, keyCode: code)!
+                    NSApp.postEvent(k, atStart: false)
+                    later(0.4) { self.dbg("after key \(code): mode=\(self.mode.rawValue) cards=\(String(describing: self.modeCards?.mode.rawValue))") }
+                }
+            }
+            later(3.2) { self.menu.cancelTracking() }
+            w.sendEvent(ev(.rightMouseDown, local))
+            dbg("menu closed")
         case "events-menu":
-            DispatchQueue.main.asyncAfter(deadline: .now() + hold) { self.menu.cancelTracking() }
+            RunLoop.main.add(Timer(timeInterval: hold, repeats: false) { _ in self.menu.cancelTracking() }, forMode: .common)
             w.sendEvent(ev(.rightMouseDown, local))
             dbg("menu closed")
         default:   // events-drag

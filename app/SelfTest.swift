@@ -1,6 +1,6 @@
 // Developer self-test: `LatteNight --selftest <outdir>`.
 // Logic checks (ladder, hysteresis, level mapping, labels, the AI switches never touching the time,
-// commit/cancel, physics staying finite) plus frozen frames of the real overlay layers rendered to PNG,
+// the mode (While AI works / Whole timer) and its flag, every caption, commit/cancel, physics staying finite) plus frozen frames of the real overlay layers rendered to PNG,
 // and the menu-bar icon set. Never runs in normal use.
 import AppKit
 
@@ -28,6 +28,9 @@ enum SelfTest {
         try? FileManager.default.createDirectory(atPath: out, withIntermediateDirectories: true)
         logic()
         switches(out)
+        modes(out)
+        captions()
+        modeLayout(out)
         statusRow()
         drags(out)
         icons(out)
@@ -102,6 +105,169 @@ enum SelfTest {
         check(a.armedEnd == .infinity && a.flag("claude") == .infinity, "infinity writes inf")
         d.removePersistentDomain(forName: suite)
         flagDir = keepDir; defaults = keepDefaults
+    }
+
+    /// The mode: default While AI works, persists, writes the "whole" flag with the window's end, never
+    /// touches the time, survives the AI switches, ends with the timer and with Off.
+    static func modes(_ out: String) {
+        let dir = out + "/mode-flags"
+        try? FileManager.default.removeItem(atPath: dir)
+        let keepDir = flagDir, keepDefaults = defaults, keepScript = daemonScript
+        flagDir = dir
+        // the watcher shipped in this bundle (v3.1), so the result does not depend on what this Mac has installed
+        daemonScript = Bundle.main.path(forResource: "watch", ofType: "sh") ?? FileManager.default.currentDirectoryPath + "/watch.sh"
+        let suite = "awake-selftest-mode-\(getpid())"
+        let d = UserDefaults(suiteName: suite)!
+        d.removePersistentDomain(forName: suite)
+        defaults = d
+        defer { d.removePersistentDomain(forName: suite); flagDir = keepDir; defaults = keepDefaults; daemonScript = keepScript }
+        let a = AppDelegate()
+        let w = { a.flagExpiry(wholeFlag) }
+        check(a.supportsWhole, "bundled watcher supports Whole timer (\(daemonScript))")
+        check(a.mode == .ai && d.object(forKey: "mode") == nil, "default mode is While AI works (no setting written)")
+        d.set("espresso", forKey: "mode")
+        check(a.mode == .ai, "an unknown saved mode reads as While AI works")
+        d.removeObject(forKey: "mode")
+
+        a.setMode(.whole)
+        check(!a.armed && w() == nil && a.flagExpiry(claude) == nil, "Whole timer while off: nothing armed, no flags")
+        a.arm(minutes: 45)
+        let end0 = a.armedEnd!
+        check(w().map { abs($0 - end0) < 1 } == true, "Whole timer + 45 min: whole flag carries the same end")
+        check(a.flagExpiry(claude).map { abs($0 - end0) < 1 } == true, "Whole timer keeps the Claude flag too (switch state kept)")
+        check(AppDelegate().mode == .whole && d.string(forKey: "mode") == "whole", "mode persists (a new app instance reads Whole timer)")
+        a.setWatching(claude, false); a.setWatching(gpt, false)
+        check(a.armedEnd == end0 && w().map { abs($0 - end0) < 1 } == true, "Whole timer with both AI switches off: still awake until the end")
+        check(Caption.text(installed: true, armed: true, end: end0, mode: a.effectiveMode, watched: [], busy: [], hhmm: { _ in "20:42" })
+              == "Awake until 20:42, whatever the AI does", "Whole timer with no AI selected: no 'No AI selected' line")
+        a.setWatching(claude, true)
+        a.setMode(.ai)
+        check(a.armedEnd == end0 && a.armed && w() == nil, "back to While AI works: time unchanged, whole flag removed")
+        check(a.flagExpiry(claude).map { abs($0 - end0) < 1 } == true, "back to While AI works: Claude flag still there")
+        a.setMode(.whole)
+        check(a.armedEnd == end0 && w().map { abs($0 - end0) < 1 } == true, "mode switch never changes the time")
+        a.allOff()
+        check(!a.armed && w() == nil && a.flagExpiry(claude) == nil, "Off removes the whole flag")
+        check(a.mode == .whole, "Off keeps the chosen mode")
+        a.arm(minutes: .infinity)
+        check(w() == .infinity && a.armedEnd == .infinity, "Whole timer + infinity: whole flag says inf (awake until Off)")
+        a.allOff()
+        // a window that ran out: the flags go even before the heartbeat cleans up
+        a.arm(minutes: 15)
+        d.set(Date().timeIntervalSince1970 - 1, forKey: "armedEnd")
+        a.syncFlags()
+        check(!a.armed && w() == nil, "an expired window drops the whole flag")
+        a.allOff()
+
+        // an installed watcher older than v3.1 cannot do Whole timer: stay on While AI works, write no whole flag
+        if a.installed {
+            let old = dir + "/old-watch.sh"
+            try? "#!/bin/bash\n# claude-lid-awake v3 (gpt, expiry)\n".write(toFile: old, atomically: true, encoding: .utf8)
+            daemonScript = old
+            a.arm(minutes: 30)
+            check(!a.supportsWhole && a.effectiveMode == .ai && w() == nil && a.mode == .whole,
+                  "v3.0 watcher: Whole timer chosen but not written; behaves as While AI works")
+            a.allOff()
+        } else {
+            print("SKIP v3.0 watcher check (watcher not installed on this Mac)")
+        }
+
+        // upgrading from v3.0: the renamed app's settings carry "mode" too, and a missing key stays While AI works
+        let src = try? String(contentsOfFile: FileManager.default.currentDirectoryPath + "/app/main.swift", encoding: .utf8)
+        if let src { check(src.contains("\"pourSound\", \"mode\"]"), "settings carry-over list includes mode") }
+    }
+
+    /// Every caption from the final labels table, word for word.
+    static func captions() {
+        let t: (Double) -> String = { _ in "20:42" }
+        let end = Date().timeIntervalSince1970 + 3600
+        func cap(_ inst: Bool = true, _ armed: Bool = true, _ e: Double? = nil, _ m: Mode = .ai, _ w: [String] = ["Claude"], _ b: [String] = []) -> String {
+            Caption.text(installed: inst, armed: armed, end: e ?? end, mode: m, watched: w, busy: b, hhmm: t)
+        }
+        let table: [(String, String)] = [
+            (cap(true, true, nil, .ai, ["Claude"], ["Claude"]), "Claude is working - your Mac stays awake, until 20:42"),
+            (cap(true, true, nil, .ai, ["Claude", "GPT"], ["Claude", "GPT"]), "Claude and GPT are working - your Mac stays awake"),
+            (cap(true, true, nil, .ai, ["Claude", "GPT"], ["GPT"]), "GPT is working - your Mac stays awake, until 20:42"),
+            (cap(true, true, .infinity, .ai, ["Claude"], ["Claude"]), "Claude is working - your Mac stays awake"),
+            (cap(true, true, nil, .ai, ["Claude"], []), "Claude is waiting - your Mac sleeps as usual"),
+            (cap(true, true, nil, .ai, ["Claude", "GPT"], []), "Claude and GPT are waiting - your Mac sleeps as usual"),
+            (cap(true, true, nil, .ai, [], []), "No AI selected - your Mac sleeps as usual"),
+            (cap(true, true, nil, .whole, ["Claude"], ["Claude"]), "Awake until 20:42, whatever the AI does"),
+            (cap(true, true, .infinity, .whole, ["Claude"], []), "Awake with no time limit, whatever the AI does"),
+            (cap(true, false, nil, .ai), "Off - your Mac sleeps as usual"),
+            (cap(true, false, nil, .whole), "Off - your Mac sleeps as usual"),
+            (cap(false, true, nil, .whole), "Not installed yet"),
+        ]
+        for (got, want) in table { check(got == want, "caption: \(want)" + (got == want ? "" : " (got: \(got))")) }
+        // one line under the cards, also with a 12-hour clock ("12:42 PM", the longest time)
+        let probe = NSTextField(wrappingLabelWithString: "Ag"); probe.font = AppDelegate.captionFont
+        probe.preferredMaxLayoutWidth = AppDelegate.rowW - 36
+        let oneLine = ceil(probe.fittingSize.height)
+        let pm: (Double) -> String = { _ in "12:42 PM" }
+        let long = [Caption.text(installed: true, armed: true, end: end, mode: .ai, watched: ["Claude"], busy: ["Claude"], hhmm: pm),
+                    Caption.text(installed: true, armed: true, end: end, mode: .whole, watched: [], busy: [], hhmm: pm)] + table.map { $0.0 }
+        let wrapped = long.filter { probe.stringValue = $0; return ceil(probe.fittingSize.height) > oneLine }
+        let need24 = long.dropFirst(2).filter { probe.stringValue = $0; return ceil(probe.fittingSize.height) > oneLine }
+        check(need24.isEmpty, "every caption is one line under the cards on a 24-hour clock")
+        probe.stringValue = long[0]
+        let w12 = probe.attributedStringValue.size().width
+        print("NOTE 12-hour clock: '\(long[0])' is \(Int(ceil(w12))) pt for \(Int(AppDelegate.rowW - 36)) pt" + (wrapped.isEmpty ? "" : "; the caption block grows to two lines on such a Mac"))
+        let all = table.map { $0.0 }.joined() + "While AI worksSleeps when it stopsWhole timerAwake until it endsTimerStay awake"
+        check(!all.contains("\u{2014}") && !all.contains("\u{2013}"), "no em or en dash in the new words")
+        check(table.allSatisfy { $0.0.count <= 55 }, "every caption within 55 characters")
+    }
+
+    /// The cards fit their text, the caption keeps two lines, and frames of every look for the eye.
+    static func modeLayout(_ out: String) {
+        let cards = ModeCards(width: AppDelegate.rowW, mode: .ai)
+        for c in [cards.ai, cards.whole] {
+            let inner = c.frame.width - 6
+            check(c.textWidthNeeded <= inner, "card '\(c.title)' text fits (\(Int(ceil(c.textWidthNeeded))) of \(Int(inner)) pt)")
+            check(c.frame.minX >= 0 && c.frame.maxX <= AppDelegate.rowW, "card '\(c.title)' inside the row")
+        }
+        check(cards.ai.accessibilityRole() == .radioButton && cards.accessibilityRole() == .radioGroup && cards.accessibilityLabel() == "Stay awake",
+              "VoiceOver: radio group 'Stay awake' of two radio buttons")
+        check(cards.ai.accessibilityLabel() == "While AI works. Sleeps when it stops." && cards.whole.accessibilityLabel() == "Whole timer. Awake until it ends.",
+              "VoiceOver labels read title and subline")
+        var picked: [Mode] = []
+        cards.onPick = { picked.append($0) }
+        func key(_ code: UInt16) -> NSEvent {
+            NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: 0, context: nil,
+                             characters: "", charactersIgnoringModifiers: "", isARepeat: false, keyCode: code)!
+        }
+        cards.keyDown(with: key(124)); cards.keyDown(with: key(124)); cards.keyDown(with: key(123))
+        check(picked == [.whole, .ai] && cards.mode == .ai && cards.ai.accessibilityValue() as? Int == 1,
+              "arrows: right picks Whole timer, left picks While AI works (repeat ignored)")
+        _ = cards.whole.accessibilityPerformPress()
+        check(cards.mode == .whole && cards.whole.accessibilityValue() as? Int == 1 && cards.ai.accessibilityValue() as? Int == 0, "VoiceOver press selects")
+
+        // caption: the longest line fits its two-line area
+        let a = AppDelegate()
+        let v = a.modeRow("Claude and GPT are waiting - your Mac sleeps as usual")
+        if let l = a.statusLabel {
+            check(l.frame.minY >= 0 && l.frame.height >= ceil(l.fittingSize.height), "longest caption fits under the cards")
+            let twelve = DateFormatter.dateFormat(fromTemplate: "j", options: 0, locale: .current)?.contains("a") == true
+            if twelve { check((v.bounds.height - 4 - ModeCard.height) > 30, "12-hour clock: caption block makes room for a second line") }
+            else { check(abs((v.bounds.height - 4 - ModeCard.height) - 30) < 0.5, "caption block is 30 pt, as drawn") }
+            check(l.frame.maxY <= v.bounds.height - 4 - ModeCard.height - 8 + 0.5, "caption hangs 8 pt under the cards")
+        }
+
+        // frames: light, dark, Reduce Transparency light / dark, each with both choices
+        for (name, dark, solid) in [("light", false, false), ("dark", true, false), ("rt-light", false, true), ("rt-dark", true, true)] {
+            for m in [Mode.ai, .whole] {
+                let row = ModeCards(width: AppDelegate.rowW, mode: m)
+                row.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
+                for c in [row.ai, row.whole] { c.forceSolid = solid }
+                let bg = NSView(frame: NSRect(x: 0, y: 0, width: row.frame.width, height: row.frame.height + 12))
+                bg.wantsLayer = true
+                bg.appearance = row.appearance
+                bg.layer?.backgroundColor = solid ? (dark ? CardInk.solidDark : CardInk.solidLight) : (dark ? hex(0x2F2621) : hex(0xF0EBE5))
+                row.frame.origin = NSPoint(x: 0, y: 6); bg.addSubview(row)
+                guard let rep = bg.bitmapImageRepForCachingDisplay(in: bg.bounds) else { continue }
+                bg.cacheDisplay(in: bg.bounds, to: rep)
+                try? rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: out + "/cards-\(name)-\(m.rawValue).png"))
+            }
+        }
     }
 
     static func makeEngine(_ host: TestHost, clock: UnsafeMutablePointer<Double>, reduce: Bool = false, dark: Bool = false) -> DragEngine {

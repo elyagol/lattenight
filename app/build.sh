@@ -12,7 +12,7 @@ APP="$NAME.app"
 EXE="${NAME// /}"   # executable: the name without spaces
 rm -rf "$APP"; mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 TMP="$(mktemp -d)"
-SRC=(app/main.swift app/Brand.swift app/Overlay.swift app/Cup.swift app/Icon.swift app/SVGPath.swift app/Sound.swift app/SelfTest.swift)
+SRC=(app/main.swift app/Brand.swift app/Mode.swift app/Overlay.swift app/Cup.swift app/Icon.swift app/SVGPath.swift app/Sound.swift app/SelfTest.swift)
 swiftc -O -swift-version 5 -target arm64-apple-macos13.0 -o "$TMP/arm64" "${SRC[@]}"
 swiftc -O -swift-version 5 -target x86_64-apple-macos13.0 -o "$TMP/x86_64" "${SRC[@]}"
 lipo -create -output "$APP/Contents/MacOS/$EXE" "$TMP/arm64" "$TMP/x86_64"

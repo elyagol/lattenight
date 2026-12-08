@@ -6,6 +6,6 @@ enum Brand {
     static let bundleID = "com.elyagol.lattenight"
     /// The bundle id before the rename; settings are carried over from it once.
     static let legacyBundleID = "com.elyagol.claude-awake"
-    static let version = "3.0.0"
-    static let build = "3"
+    static let version = "3.1.0"
+    static let build = "4"
 }
